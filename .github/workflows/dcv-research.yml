@@ -11,7 +11,8 @@ concurrency:
 jobs:
   research:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    # v0.10.14: long enough for DCV_RUNNER_SECONDS (default 840 s) + setup. An empty queue still exits in ~1-2 min.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +35,9 @@ jobs:
       - name: Compute and resume research jobs
         run: node scripts/actions-runner.mjs
         env:
+          DCV_RUNNER_SECONDS: ${{ vars.DCV_RUNNER_SECONDS || '840' }}
+          DCV_RUNNER_MAX_JOBS: ${{ vars.DCV_RUNNER_MAX_JOBS || '30' }}
+          DCV_RUNNER_MAX_CALLS: ${{ vars.DCV_RUNNER_MAX_CALLS || '900' }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}

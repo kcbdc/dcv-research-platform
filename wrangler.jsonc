@@ -38,7 +38,10 @@
     "GITHUB_REPO": "dcv-research-platform",
     "GITHUB_WORKFLOW": "dcv-research.yml",
     "GITHUB_REF": "main",
-    "GITHUB_DISPATCH_COOLDOWN_SECONDS": "180"
+    "GITHUB_DISPATCH_COOLDOWN_SECONDS": "180",
+    "HUMAN_EVIDENCE_BATCH_MINUTES": "360",
+    "REPORT_MAX_AGE_HOURS": "12",
+    "WORKER_HEAVY_COMPUTE": "false"
   },
   "triggers": {
     "crons": [

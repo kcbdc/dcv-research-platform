@@ -378,6 +378,11 @@ async function loadScenarios(env,projectId,phase,cal,replicationSnapshot=null){
     if(rows.length)return {scenarios:rows.map(r=>({...scenarioFromRow(r,cal),validation_group:'Historical'})),source:'user_historical_scenarios',empirical_ready:false,episode_n:0};
     return {scenarios:syntheticScenarios(cal),source:'published_summary_anchor',empirical_ready:false,episode_n:0};
   }
+  if(phase==='external'){
+    // EXTERNAL-POWER-v1: official BIS/ECB mapped scenarios only, evaluated with a per-group powered sample.
+    const official=replicationSnapshot?[]:await officialValidationScenarios(env,projectId,cal);
+    return {scenarios:official,source:'official_external_validation_powered',empirical_ready:true,episode_n:official.length,official_scenarios:official.length};
+  }
   if(phase==='stress'){
     const rows=replicationSnapshot?.scenario_rows?.length?replicationSnapshot.scenario_rows.filter(r=>r.scenario_type==='adversarial'):await cached(env,projectId,'scn:user-adversarial',()=>all(env.DB,`SELECT * FROM scenarios WHERE project_id=? AND scenario_type='adversarial' ORDER BY name`,[projectId]));
     if(rows.length)return {scenarios:rows.map(r=>scenarioFromRow(r,cal)),source:replicationSnapshot?'replication_snapshot_adversarial_scenarios':'user_adversarial_scenarios',empirical_ready:true,episode_n:rows.length};
@@ -405,13 +410,43 @@ async function priorAggregate(env,candidateId,phase){
 // Historical/stress outcomes are scoped to the evidence revision. Exploration and
 // confirmation remain frozen-protocol units to preserve their existing identity.
 export function simulationUnitId(candidateId,phase,cycle,evidenceRevision){
-  const suffix=['historical','stress','recompute'].includes(phase)
+  const suffix=['historical','stress','recompute','external'].includes(phase)
     ? `rev_${Number(evidenceRevision||0)}` : 'protocol';
   return `sim_unit_${candidateId}_${phase}_${cycle}_${suffix}`;
 }
-function nForPhase(config,phase){ if(phase==='exploration')return config.exploration_n;if(phase==='refinement')return config.refinement_n;if(phase==='confirmation')return config.confirmation_n;return config.robust_n; }
+// EXTERNAL-POWER-v1 -------------------------------------------------------------------------
+// In the stress phase the BIS/ECB official scenarios are 3+3 of ~42 scenarios, so each group receives
+// only ~21 of 300 episodes. Under the familywise Bonferroni z (~4.2) the Wilson upper bound of a
+// zero-exceedance loss rate is then ~0.46, far above loss_exceed_max=0.10: such a subset can never be
+// shown to PASS (it is always HOLD). The external phase re-evaluates ONLY the official scenarios with a
+// per-group sample large enough for a zero-event result to clear the limit. It is additive evidence for
+// the BIS/ECB layers; it does not change confirmation/historical/stress results or the G3 rule.
+export function externalGroupEpisodes(config,constraints){
+  const p=Number(constraints?.loss_exceed_max);
+  const confidence=Number(config?.familywise_confidence||.95);
+  const fam=Math.max(1,Number(config?.family_size||1))*(config?.noninferiority?2:1);
+  const constraintCount=Object.keys(PROB_CONSTRAINTS).length+Object.keys(MEAN_CONSTRAINTS).length+(Number.isFinite(Number(constraints?.loss_max??constraints?.loss_mean_max))?1:0);
+  const nominal=confidence>=.99?2.576:confidence>=.95?1.96:1.645;
+  const z=(config?.multiplicity_method||'bonferroni')==='bonferroni'?normInv(1-(1-confidence)/(2*fam*constraintCount)):nominal;
+  const lo=Math.max(30,Number(config?.external_min_n||120)),hi=Math.max(lo,Number(config?.external_max_n||900));
+  if(!(p>0&&p<1))return {per_group:Math.max(lo,Math.min(hi,Number(config?.robust_n||300))),zero_event_required:null,z};
+  const zeroEvent=Math.ceil(z*z*(1-p)/p);
+  return {per_group:Math.max(lo,Math.min(hi,2*zeroEvent)),zero_event_required:zeroEvent,z};
+}
+export function externalPlan(scenarios,config,constraints){
+  const need=externalGroupEpisodes(config,constraints),groups=new Map();
+  for(const sc of scenarios){const g=sc.validation_group||'External';if(!groups.has(g))groups.set(g,[]);groups.get(g).push(sc);}
+  const perScenario=new Map(),queues=[];
+  for(const [g,list] of groups){const reps=Math.ceil(need.per_group/Math.max(1,list.length));for(const sc of list){perScenario.set(sc.key,reps);queues.push({sc,left:reps});}}
+  // Round-robin so the schedule is deterministic and every scenario is spread across the seed stream.
+  const schedule=[];let more=true;while(more){more=false;for(const q of queues)if(q.left>0){schedule.push(q.sc);q.left--;more=true;}}
+  const meta={method:'EXTERNAL-POWER-v1',per_group_target:need.per_group,zero_event_required:need.zero_event_required,z_critical:need.z,
+    groups:Object.fromEntries([...groups].map(([g,list])=>[g,{scenarios:list.map(x=>x.key),episodes:list.reduce((n,x)=>n+perScenario.get(x.key),0),mapping:list[0]?.external_mapping||null}]))};
+  return {schedule,meta};
+}
+function nForPhase(config,phase){ if(phase==='external')return config.robust_n; if(phase==='exploration')return config.exploration_n;if(phase==='refinement')return config.refinement_n;if(phase==='confirmation')return config.confirmation_n;return config.robust_n; }
 export async function computeCandidate(env,projectId,candidateId,phase='exploration',cycle=0){
-  if(['github-actions','hybrid'].includes(env.COMPUTE_EXECUTOR)&&env.EXTERNAL_RUNTIME!=='github-actions'&&!(env.COMPUTE_EXECUTOR==='hybrid'&&env.EMERGENCY_WORKER_COMPUTE==='1'&&phase==='exploration'))throw new Error('compute_requires_github_actions');
+  if(['github-actions','hybrid'].includes(env.COMPUTE_EXECUTOR)&&env.EXTERNAL_RUNTIME!=='github-actions'&&!(env.COMPUTE_EXECUTOR==='hybrid'&&(String(env.WORKER_HEAVY_COMPUTE||'')==='true'||(env.EMERGENCY_WORKER_COMPUTE==='1'&&phase==='exploration'))))throw new Error('compute_requires_github_actions');
   const c=await one(env.DB,`SELECT * FROM design_candidates WHERE id=? AND project_id=?`,[candidateId,projectId]);if(!c)throw new Error('candidate_not_found');
   const projectMeta=await cached(env,projectId,'project:compute-meta',()=>one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]),30_000);const projectCycle=Number(projectMeta?.research_cycle||1),projectRev=Number(projectMeta?.evidence_revision||0);if(Number(c.research_cycle||1)!==projectCycle)throw new Error('candidate_superseded_by_new_cycle');
   const protocolAttestation=await assertProtocolIntegrity(env,projectId,{cycle:projectCycle});
@@ -427,11 +462,11 @@ export async function computeCandidate(env,projectId,candidateId,phase='explorat
   const key=`reviewer:latest:${projectCycle}:${projectRev}`;const rm=await cached(env,projectId,key,()=>one(env.DB,`SELECT model_json FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? ORDER BY version DESC LIMIT 1`,[projectId,projectCycle,projectRev]));const fittedReviewer=rm?safeJson(rm.model_json,{}):null;
   // Selection is no longer performed under an ideal reviewer. Before a qualified human model exists, a preregistered degraded-reviewer condition is used; once fitted, the current-revision human model is used in every phase.
   let reviewer=fittedReviewer||degradedReviewer;
-  const scenarioPack=await loadScenarios(env,projectId,phase==='recompute'?'confirmation':phase,cal,replicationSnapshot); const scenarios=(config.replication_mode==='independent_replication_v1'&&['confirmation','recompute'].includes(phase)&&config.replication_scenario_mode==='deterministic_holdout_perturbation_v1')?replicationHoldoutScenarios(scenarioPack.scenarios,config.replication_scenario_salt):scenarioPack.scenarios; const seedNamespace=config.replication_mode==='independent_replication_v1'?`${projectId}|replication|${config.replication_seed_salt||'unsalted'}`:projectId; const seed=deterministicSeed(seedNamespace,c.pair_seed_key||candidateId,phase,cycle),rng=mulberry32(seed),n=nForPhase(config,phase);
+  const scenarioPack=await loadScenarios(env,projectId,phase==='recompute'?'confirmation':phase,cal,replicationSnapshot); const scenarios=(config.replication_mode==='independent_replication_v1'&&['confirmation','recompute'].includes(phase)&&config.replication_scenario_mode==='deterministic_holdout_perturbation_v1')?replicationHoldoutScenarios(scenarioPack.scenarios,config.replication_scenario_salt):scenarioPack.scenarios; const seedNamespace=config.replication_mode==='independent_replication_v1'?`${projectId}|replication|${config.replication_seed_salt||'unsalted'}`:projectId; const seed=deterministicSeed(seedNamespace,c.pair_seed_key||candidateId,phase,cycle),rng=mulberry32(seed),externalPlanInfo=phase==='external'?externalPlan(scenarios,config,constraints):null,n=externalPlanInfo?externalPlanInfo.schedule.length:nForPhase(config,phase);if(phase==='external'&&!scenarios.length)return {skipped:'no_official_external_mapping'};
   const id=simulationUnitId(candidateId,phase,cycle,projectRev),saved=await one(env.DB,`SELECT result_json FROM simulation_runs WHERE id=?`,[id]);
-  const batch=emptyAgg(),baseline=emptyAgg();if(!saved)for(let i=0;i<n;i++){const sc=scenarios[i%scenarios.length],episodeSeed=hashString(seed+'|'+i);addEpisode(batch,simulateEpisode(c,constraints,mulberry32(episodeSeed),sc,reviewer,config,mulberry32(episodeSeed^0x5a5a)),sc.key,sc.validation_group||null);if(config.noninferiority)addEpisode(baseline,simulateEpisode({...c,authority_k:0},constraints,mulberry32(episodeSeed),sc,reviewer,config,mulberry32(episodeSeed^0x5a5a)),sc.key,sc.validation_group||null);}
+  const batch=emptyAgg(),baseline=emptyAgg();if(!saved)for(let i=0;i<n;i++){const sc=externalPlanInfo?externalPlanInfo.schedule[i]:scenarios[i%scenarios.length],episodeSeed=hashString(seed+'|'+i);addEpisode(batch,simulateEpisode(c,constraints,mulberry32(episodeSeed),sc,reviewer,config,mulberry32(episodeSeed^0x5a5a)),sc.key,sc.validation_group||null);if(config.noninferiority)addEpisode(baseline,simulateEpisode({...c,authority_k:0},constraints,mulberry32(episodeSeed),sc,reviewer,config,mulberry32(episodeSeed^0x5a5a)),sc.key,sc.validation_group||null);}
   let combined=batch; if(!saved&&['refinement','confirmation'].includes(phase)){const prior=await priorAggregate(env,candidateId,phase);combined=mergeAgg(prior,batch);}
-  const confirmatory=['confirmation','historical','stress','recompute'].includes(phase);
+  const confirmatory=['confirmation','historical','stress','recompute','external'].includes(phase);
   const ev=saved?safeJson(saved.result_json,{}):finalizeAgg(combined,constraints,confirmatory?config.familywise_confidence:config.confidence,{method:config.multiplicity_method,familySize:config.family_size*(config.noninferiority?2:1),adjust:confirmatory});
   if(config.noninferiority&&!saved){const base=finalizeAgg(baseline,constraints,config.familywise_confidence,{method:'bonferroni',familySize:config.family_size*2,adjust:true});applyNoninferiority(ev,finalizeAgg(batch,constraints,config.familywise_confidence,{method:'bonferroni',familySize:config.family_size*2,adjust:true}),base,config.noninferiority);}
   const m=ev.metrics;
@@ -439,7 +474,7 @@ export async function computeCandidate(env,projectId,candidateId,phase='explorat
   if(Number(currentScope?.research_cycle||1)!==projectCycle||Number(currentScope?.evidence_revision||0)!==projectRev)throw new Error('compute_scope_changed_during_run');
   const resultHash=saved?ev.result_hash:await sha256Hex(stableStringify({seed,phase,cycle,projectRev,raw:batch,metrics:m}));
   await env.DB.batch([
-    env.DB.prepare(`INSERT OR IGNORE INTO simulation_runs(id,project_id,candidate_id,phase,seed,n,loss_mean,loss_exceed_rate,fp_rate,fn_rate,review_burden,recovery_time,regret,result_json,created_at,evidence_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(id,projectId,candidateId,phase,seed,n,m.loss_mean,m.loss_exceed_rate,m.fp_rate,m.fn_rate,m.review_burden,m.recovery_time,null,JSON.stringify({...ev,result_hash:resultHash,raw:saved?ev.raw:batch,cycle,runner_code_revision:env.RUNNER_CODE_REVISION||null,engine_version:ENGINE_VERSION,loss_policy:config.loss_policy,delay_mode:config.delay_mode,confidence_method:config.confidence_method,candidate_role:c.candidate_role,reviewer_source:fittedReviewer?'current_revision_human_model':'preregistered_degraded_reviewer_v1',estimator:c.estimator,reviewer_used:!!reviewer,scenario_source:config.replication_mode==='independent_replication_v1'&&['confirmation','recompute'].includes(phase)?`${scenarioPack.source}+independent_holdout_v1`:scenarioPack.source,replication_mode:config.replication_mode||null,replication_seed_namespace:config.replication_mode==='independent_replication_v1'?'independent':null,replication_scenario_mode:config.replication_scenario_mode||null,protocol_hash:protocolAttestation?.protocol_hash||null,protocol_definition_version:protocolAttestation?.definition_version??null,protocol_attested_at_run:true,empirical_ready:scenarioPack.empirical_ready,empirical_episode_n:scenarioPack.episode_n,empirical_profile:cal.profile.version}),nowIso(),projectRev),
+    env.DB.prepare(`INSERT OR IGNORE INTO simulation_runs(id,project_id,candidate_id,phase,seed,n,loss_mean,loss_exceed_rate,fp_rate,fn_rate,review_burden,recovery_time,regret,result_json,created_at,evidence_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(id,projectId,candidateId,phase,seed,n,m.loss_mean,m.loss_exceed_rate,m.fp_rate,m.fn_rate,m.review_burden,m.recovery_time,null,JSON.stringify({...ev,...(externalPlanInfo&&!saved?{external_power:externalPlanInfo.meta}:{}),result_hash:resultHash,raw:saved?ev.raw:batch,cycle,runner_code_revision:env.RUNNER_CODE_REVISION||null,engine_version:ENGINE_VERSION,loss_policy:config.loss_policy,delay_mode:config.delay_mode,confidence_method:config.confidence_method,candidate_role:c.candidate_role,reviewer_source:fittedReviewer?'current_revision_human_model':'preregistered_degraded_reviewer_v1',estimator:c.estimator,reviewer_used:!!reviewer,scenario_source:config.replication_mode==='independent_replication_v1'&&['confirmation','recompute'].includes(phase)?`${scenarioPack.source}+independent_holdout_v1`:scenarioPack.source,replication_mode:config.replication_mode||null,replication_seed_namespace:config.replication_mode==='independent_replication_v1'?'independent':null,replication_scenario_mode:config.replication_scenario_mode||null,protocol_hash:protocolAttestation?.protocol_hash||null,protocol_definition_version:protocolAttestation?.definition_version??null,protocol_attested_at_run:true,empirical_ready:scenarioPack.empirical_ready,empirical_episode_n:scenarioPack.episode_n,empirical_profile:cal.profile.version}),nowIso(),projectRev),
     env.DB.prepare(`INSERT OR IGNORE INTO candidate_evidence(id,project_id,candidate_id,phase,cycle,classification,boundary_score,metrics_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)`).bind(`evidence_${id}`,projectId,candidateId,phase,cycle,ev.classification,ev.boundary_score,JSON.stringify(ev),nowIso())
   ]);
   if(['exploration','refinement'].includes(phase)){
@@ -464,7 +499,7 @@ export async function computeCandidate(env,projectId,candidateId,phase='explorat
   // instead of waiting for validate_project (which can be blocked by other candidates).
   // Matrix is derived: never discard a successfully persisted scientific run if its
   // cache refresh encounters a transient D1 API error; GET can rebuild it later.
-  if(['confirmation','historical','stress'].includes(phase)){
+  if(['confirmation','historical','stress','external'].includes(phase)){
     try{await refreshValidationMatrix(env,projectId,{candidateId});}
     catch(matrixError){
       try{await audit(env,projectId,'agent','validation_matrix.refresh_pending','candidate',candidateId,{phase,error:String(matrixError).slice(0,180)});}catch(_){}
@@ -497,6 +532,21 @@ export async function enqueueRobustValidation(env,projectId){
   // 작업당 INSERT+큐 전송 1회씩 하던 것을 배치로
   await enqueueMany(env,projectId,'compute_candidate',next,50);
   return{queued:next.length,candidates:cands.length};
+}
+// EXTERNAL-POWER-v1: powered BIS/ECB evidence for every Synthetic-confirmed candidate whose robust
+// (historical+stress) runs already exist at the current revision. Never blocks G3/approval.
+export async function enqueueExternalValidation(env,projectId,{limit=200}={}){
+  const proj=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]); const cycle=Number(proj?.research_cycle||1),rev=Number(proj?.evidence_revision||0);
+  const mapped=await one(env.DB,`SELECT COUNT(*) n FROM external_validation_metrics WHERE project_id=? AND mapping_key IN ('D_CPMI','R_ECB')`,[projectId]).catch(()=>null);
+  if(!Number(mapped?.n||0))return {queued:0,reason:'no_official_mapping'};
+  const cands=await all(env.DB,`SELECT c.id FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
+    AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=?)
+    AND NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='external' AND r.evidence_revision=?)
+    AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=c.project_id AND j.type='compute_candidate' AND j.phase='external' AND j.status IN ('queued','running')
+      AND json_extract(j.payload_json,'$.candidate_id')=c.id AND CAST(json_extract(j.payload_json,'$.evidence_revision') AS INTEGER)=?)
+    ORDER BY c.boundary_score DESC LIMIT ?`,[projectId,cycle,rev,rev,rev,Math.max(1,Number(limit)||200)]);
+  await enqueueMany(env,projectId,'compute_candidate',cands.map(c=>({candidate_id:c.id,phase:'external',cycle:0,evidence_revision:rev})),52);
+  return {queued:cands.length};
 }
 export async function computeRegretTable(env,projectId,preloadedRuns=null){
   const proj=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]); const cycle=Number(proj?.research_cycle||1),rev=Number(proj?.evidence_revision||0);

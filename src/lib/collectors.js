@@ -34,7 +34,7 @@ export async function collectProject(env, projectId,{dueOnly=false}={}){
         const fr=await collectFdicSource(env,projectId,s);
         inserted+=Number(fr.inserted||0);
         if(fr.errors?.length) errors.push(...fr.errors.map(x=>({source:s.name,...x})));
-        {const ts=nowIso();await run(env.DB,`UPDATE data_sources SET last_fetched_at=?,last_status=?,next_fetch_at=CASE WHEN ? THEN ? ELSE strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || cadence_minutes || ' minutes')) END WHERE id=?`,[fr.partial?null:ts,fr.partial?'partial:resume_next_tick':fr.errors?.length?`partial:${fr.errors.length}`:'ok',fr.partial?1:0,ts,ts,s.id]);}
+        {const ts=nowIso();await run(env.DB,`UPDATE data_sources SET last_fetched_at=?,last_status=?,next_fetch_at=CASE WHEN ? THEN ? ELSE strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || MAX(COALESCE(cadence_minutes,60),CASE kind WHEN 'fdic_sod' THEN 43200 WHEN 'fdic_financials' THEN 10080 ELSE 60 END) || ' minutes')) END WHERE id=?`,[fr.partial?null:ts,fr.partial?'partial:resume_next_tick':fr.errors?.length?`partial:${fr.errors.length}`:'ok',fr.partial?1:0,ts,ts,s.id]);}
         continue;
       }
       const headers=safeJson(s.headers_json,{});
@@ -74,6 +74,7 @@ export async function collectProject(env, projectId,{dueOnly=false}={}){
       {const ts=nowIso();await run(env.DB,`UPDATE data_sources SET last_fetched_at=?,last_status=?,next_fetch_at=strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || cadence_minutes || ' minutes')) WHERE id=?`,[ts,`error:${String(e).slice(0,120)}`,ts,s.id]);}
     }
   }
-  await audit(env,projectId,'agent','collect.complete','project',projectId,{inserted,empiricalRows,errors});
+  // v0.10.14: an empty due-scan is not an event (was ~1,600 audit rows / 2 days).
+  if(sources.length||errors.length)await audit(env,projectId,'agent','collect.complete','project',projectId,{inserted,empiricalRows,errors});
   return {inserted,empiricalRows,errors,sources:sources.length};
 }

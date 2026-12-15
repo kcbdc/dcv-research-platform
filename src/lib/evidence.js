@@ -1,4 +1,4 @@
-import { one, run, audit, enqueueOnce } from './db.js';
+import { one, all, run, audit, enqueueOnce } from './db.js';
 import { nowIso, uid } from './util.js';
 import { bust } from './memo.js';
 
@@ -80,6 +80,48 @@ export async function registerEvidence(env,projectId,{kind,impact_from=null,sour
   bust(env,projectId);
   await audit(env,projectId,'agent','evidence.registered','project',projectId,{kind,impact,source,nextRevision,nextCycle,fullCycle,detail});
   return{evidence_revision:nextRevision,research_cycle:nextCycle,impact_from:impact,full_cycle:fullCycle};
+}
+
+// v0.10.14 — human-evidence batching.
+// Every participant answer used to call registerEvidence(HUMAN_TRIAL) directly, i.e. bump evidence_revision
+// (r4,024 → r4,025 …), mark approvals STALE and — because historical/stress/recompute runs are keyed on the
+// revision — invalidate every robust run of every confirmed candidate. With ~4,000 answers the robust
+// queue could never catch up. Answers are now stored immediately (reviewer_trials is the source of truth)
+// and the revision is advanced once per batch window by flushDeferredHumanEvidence().
+export function humanBatchMinutes(env){const v=Number(env?.HUMAN_EVIDENCE_BATCH_MINUTES??360);return Number.isFinite(v)&&v>=0?v:360;}
+export async function deferHumanEvidence(env,projectId,{kind='HUMAN_TRIAL',source='human_qc_main_v2',detail={}}={}){
+  if(humanBatchMinutes(env)===0)return registerEvidence(env,projectId,{kind,source,detail});
+  try{
+    const ts=nowIso();
+    const r=await run(env.DB,`UPDATE projects SET deferred_human_events=COALESCE(deferred_human_events,0)+1,deferred_human_first_at=COALESCE(deferred_human_first_at,?) WHERE id=?`,[ts,projectId]);
+    if(!Number(r?.meta?.changes||0))throw new Error('project_not_found');
+    const p=await one(env.DB,`SELECT research_cycle,evidence_revision,deferred_human_events,deferred_human_first_at FROM projects WHERE id=?`,[projectId]);
+    const due=new Date(Date.parse(p?.deferred_human_first_at||ts)+humanBatchMinutes(env)*60000).toISOString();
+    return {deferred:true,kind,pending_human_events:Number(p?.deferred_human_events||1),evidence_revision:Number(p?.evidence_revision||0),research_cycle:Number(p?.research_cycle||1),batch_due_at:due};
+  }catch(e){
+    if(String(e.message||e)==='project_not_found')throw e;
+    // Migration 0039 not applied yet: keep the legacy per-answer behaviour rather than losing evidence.
+    return registerEvidence(env,projectId,{kind,source,detail});
+  }
+}
+export async function flushDeferredHumanEvidence(env,{projectId=null,force=false,limit=4}={}){
+  const minutes=humanBatchMinutes(env),cutoff=new Date(Date.now()-minutes*60000).toISOString();
+  let rows=[];
+  try{
+    rows=projectId
+      ? await all(env.DB,`SELECT id,deferred_human_events n,deferred_human_first_at first_at FROM projects WHERE id=? AND COALESCE(deferred_human_events,0)>0 ${force?'':'AND deferred_human_first_at<=?'}`,force?[projectId]:[projectId,cutoff])
+      : await all(env.DB,`SELECT id,deferred_human_events n,deferred_human_first_at first_at FROM projects WHERE COALESCE(deferred_human_events,0)>0 ${force?'':'AND deferred_human_first_at<=?'} ORDER BY deferred_human_first_at LIMIT ?`,force?[limit]:[cutoff,limit]);
+  }catch(_){return {flushed:0,unavailable:true};}
+  const out=[];
+  for(const r of rows){
+    const n=Number(r.n||0);
+    // Reset first so answers arriving during registerEvidence start a new window instead of being lost.
+    const claim=await run(env.DB,`UPDATE projects SET deferred_human_events=MAX(0,COALESCE(deferred_human_events,0)-?),deferred_human_first_at=CASE WHEN COALESCE(deferred_human_events,0)-?>0 THEN ? ELSE NULL END WHERE id=? AND COALESCE(deferred_human_events,0)>=?`,[n,n,nowIso(),r.id,n]);
+    if(!Number(claim?.meta?.changes||0))continue;
+    const ev=await registerEvidence(env,r.id,{kind:'HUMAN_TRIAL',source:'human_batch_coalescer',detail:{batched_observations:n,first_at:r.first_at,window_minutes:minutes}});
+    out.push({project_id:r.id,observations:n,evidence_revision:ev.evidence_revision});
+  }
+  return {flushed:out.length,projects:out};
 }
 
 export async function approvalGates(env,projectId){

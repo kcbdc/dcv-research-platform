@@ -15,7 +15,7 @@ import { aiJson } from './lib/ai.js';
 import { empiricalReadiness, ensureEmpiricalProfile, importEmpiricalEpisodes, refitEmpiricalCalibration, loadEmpiricalCalibration, seedBundledEmpiricalPanel } from './lib/empirical.js';
 import { scientificSignoff } from './lib/approve.js';
 import { latestProtocol } from './lib/rigor.js';
-import { registerEvidence, approvalGates, assertNotHumanFrozen, setHumanFreeze, isHumanFrozen } from './lib/evidence.js';
+import { registerEvidence, approvalGates, assertNotHumanFrozen, setHumanFreeze, isHumanFrozen, deferHumanEvidence, flushDeferredHumanEvidence } from './lib/evidence.js';
 import { humanPoolStatus, setHumanPool } from './lib/human_pool.js';
 import { SOURCE_PRESETS } from './lib/source_presets.js';
 import { explainFdicError, resolveFdicLinks, confirmFdicLink, fdicStatus, enableFdicConnectors, buildFdicReverificationRankings, getFdicReverificationRankings, getFdicReverificationWorkbench, saveFdicReverificationReview, attachFdicReviewEvidenceRevision } from './lib/fdic.js';
@@ -193,7 +193,7 @@ async function api(request,env,ctx=null){
     const b=await bodyJson(request);if(!b.trial_id)return json({error:'legacy_path_disabled_use_admin_legacy_endpoint'},410);
     const hs=request.headers.get('x-human-session')||'';
     if(!(await verifyHumanSession(env,parts[2],b.participant_hash,hs)))return json({error:'invalid_human_session'},401);
-    try{const saved=await recordHumanTrial(env,parts[2],b,hs);const ev=await registerEvidence(env,parts[2],{kind:'HUMAN_TRIAL',source:'human_qc_main_v2',detail:{observation_id:saved.id}});return json({...saved,revalidation:ev},201);}catch(e){return json({error:e.message},400);}
+    try{const saved=await recordHumanTrial(env,parts[2],b,hs);const ev=await deferHumanEvidence(env,parts[2],{kind:'HUMAN_TRIAL',source:'human_qc_main_v2',detail:{observation_id:saved.id}});return json({...saved,revalidation:ev},201);}catch(e){return json({error:e.message},400);}
   }
 
   if(access!=='admin') return json({error:'route_access_misclassified'},500);
@@ -306,6 +306,7 @@ async function api(request,env,ctx=null){
       ]);
       const ev=await registerEvidence(env,projectId,{kind:'HUMAN_TRIAL_LEGACY',source:'admin_legacy_import',detail:{observation_id:id}});return json({id,protocol:LEGACY_PROTOCOL,revalidation:ev},201);
     }
+    if(parts[3]==='human-evidence' && parts[4]==='flush' && method==='POST'){ return json(await flushDeferredHumanEvidence(env,{projectId,force:true})); }
     if(parts[3]==='validation-matrix' && method==='GET'){ return json(await getValidationMatrix(env,projectId)); }
     if(parts[3]==='validation-matrix' && method==='POST'){ return json(await refreshValidationMatrix(env,projectId)); }
     if(parts[3]==='scenarios' && method==='GET'){ return json({scenarios:await all(env.DB,`SELECT * FROM scenarios WHERE project_id=? ORDER BY scenario_type,name`,[projectId])}); }

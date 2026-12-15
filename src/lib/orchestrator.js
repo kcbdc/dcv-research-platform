@@ -4,7 +4,7 @@ import { ensureFrozenProtocol } from './rigor.js';
 import { defineProject } from './define.js';
 import { collectProject } from './collectors.js';
 import { measureProject } from './measure.js';
-import { seedCandidates, computeCandidate, enqueueRobustValidation } from './compute.js';
+import { seedCandidates, computeCandidate, enqueueRobustValidation, enqueueExternalValidation } from './compute.js';
 import { validateProject } from './validate.js';
 import { fitReviewerModel } from './reviewer.js';
 import { enqueueRecompute, finalizeRecompute } from './recompute.js';
@@ -12,7 +12,7 @@ import { approveProject } from './approve.js';
 import { generateReport } from './report.js';
 import { compareStudy } from './crosscase.js';
 import { refitEmpiricalCalibration, seedBundledEmpiricalPanel } from './empirical.js';
-import { approvalGates, registerEvidence, isHumanFrozen } from './evidence.js';
+import { approvalGates, registerEvidence, isHumanFrozen, flushDeferredHumanEvidence } from './evidence.js';
 import {syncReplicationStatus} from './replication.js';
 
 // phase 컬럼(마이그레이션 0007)과 (project_id,type,status,phase) 인덱스로 존재 여부만 확인한다.
@@ -22,6 +22,75 @@ async function jobExists(env,projectId,type,phase=null){
     ? await one(env.DB,`SELECT 1 x FROM jobs WHERE project_id=? AND type=? AND status IN ('queued','running') AND phase=? LIMIT 1`,[projectId,type,phase])
     : await one(env.DB,`SELECT 1 x FROM jobs WHERE project_id=? AND type=? AND status IN ('queued','running') LIMIT 1`,[projectId,type]);
   return !!r;
+}
+
+
+// Per-isolate throttle for recovery sweeps (not cleared by memo.bust). advance_project runs every Cron tick;
+// the sweeps read jobs/candidates and only need to run every few minutes.
+const sweepStores=new WeakMap();
+function sweepDue(env,projectId,name,ms){
+  const db=env?.DB;if(!db||typeof db!=='object'||!(ms>0))return true;
+  let m=sweepStores.get(db);if(!m){m=new Map();sweepStores.set(db,m);}
+  const k=projectId+'|'+name,now=Date.now(),last=m.get(k)||0;if(now-last<ms)return false;m.set(k,now);return true;
+}
+const SWEEP_MS=env=>Math.max(0,Number(env?.RECOVERY_SWEEP_SECONDS??300))*1000;
+
+// v0.10.14 — stranded-candidate recovery.
+// A candidate leaves 'pending' after exploration and becomes 'provisionally_feasible' or 'unresolved'.
+// Its next step (confirmation / refinement) is a separate job. If that job is lost (superseded by an
+// evidence revision, compute_scope_changed_during_run exhausting max_attempts, stale-lock cleanup, prune),
+// the candidate stays "active" forever: older builds only re-queued status='pending', so advanceProject
+// returned 'cdrs_boundary_search' on every tick and G3..G6 never started. Recovery replays the latest
+// SAVED step (computeCandidate reuses the stored run by simulationUnitId, so no recomputation and no new
+// evidence), which re-applies the transition rule and re-enqueues the lost next step.
+export async function recoverStrandedCandidates(env,projectId,cycle,{limit=60,force=false}={}){
+  if(!force&&!sweepDue(env,projectId,'stranded',SWEEP_MS(env)))return {queued:0,throttled:true};
+  const rows=await all(env.DB,`SELECT c.id,
+      (SELECT r.phase FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase IN ('exploration','refinement','confirmation') ORDER BY r.created_at DESC LIMIT 1) last_phase,
+      (SELECT CAST(COALESCE(json_extract(r.result_json,'$.cycle'),0) AS INTEGER) FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase IN ('exploration','refinement','confirmation') ORDER BY r.created_at DESC LIMIT 1) last_cycle
+    FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status IN ('provisionally_feasible','unresolved')
+      AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=c.project_id AND j.type='compute_candidate' AND j.status IN ('queued','running') AND json_extract(j.payload_json,'$.candidate_id')=c.id)
+      AND (SELECT COUNT(*) FROM jobs f WHERE f.project_id=c.project_id AND f.type='compute_candidate' AND json_extract(f.payload_json,'$.candidate_id')=c.id AND f.status='failed'
+        AND COALESCE(f.last_error,'') NOT LIKE '%D1_RATE_LIMITED%' AND COALESCE(f.last_error,'') NOT LIKE '%429%' AND COALESCE(f.last_error,'') NOT LIKE '%rate_limit%'
+        AND COALESCE(f.last_error,'') NOT LIKE '%stale_lock_recovered%' AND COALESCE(f.last_error,'') NOT LIKE '%superseded%' AND COALESCE(f.last_error,'') NOT LIKE '%compute_scope_changed_during_run%')<3
+    ORDER BY c.boundary_score DESC LIMIT ?`,[projectId,cycle,Math.max(1,Number(limit)||60)]);
+  const payloads=rows.map(r=>({candidate_id:r.id,phase:r.last_phase||'exploration',cycle:r.last_phase?Number(r.last_cycle||0):0,recovery:'stranded_active_v1'}));
+  if(payloads.length){await enqueueMany(env,projectId,'compute_candidate',payloads,38);await audit(env,projectId,'agent','compute.stranded_recovered','project',projectId,{cycle,queued:payloads.length,phases:payloads.reduce((m,x)=>(m[x.phase]=(m[x.phase]||0)+1,m),{})});}
+  return {queued:payloads.length};
+}
+
+// v0.10.14 — rolling (interim) evidence gates.
+// G3 Robust Validation is a per-candidate rule (confirmation+historical+stress all FEASIBLE). It used to
+// run only after the WHOLE candidate pool finished exploring, so a few slow/stranded candidates froze
+// G3..G5 for every already-confirmed candidate. Once every Synthetic-confirmed candidate has current-
+// revision historical+stress runs, validation/human-fit/recompute proceed for that subset. Approval stays
+// gated on the full pool (approveProject refuses while candidates are still active), so the regret
+// ranking used for the final selection is never taken from an incomplete pool.
+export async function advanceInterimGates(env,projectId,cycle,rev,{force=false}={}){
+  if(!force&&!sweepDue(env,projectId,'interim',SWEEP_MS(env)))return {interim:null,throttled:true};
+  const g=await one(env.DB,`SELECT
+    EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible') has_confirmed,
+    EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
+      AND (NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='historical' AND r.evidence_revision=?)
+        OR NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=?))) robust_missing,
+    EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
+      AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type='robust' AND v.evidence_revision=?)) validation_missing,
+    EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=? AND j.status IN ('queued','running') AND j.type IN ('validate_project','fit_reviewer','recompute_project','finalize_recompute')) gate_job,
+    EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=? AND j.status IN ('queued','running') AND j.type='compute_candidate' AND j.phase='recompute') recompute_job,
+    EXISTS(SELECT 1 FROM reviewer_models m WHERE m.project_id=? AND m.research_cycle=? AND m.evidence_revision=?) reviewer_ready,
+    EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
+      AND NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='recompute' AND r.evidence_revision=?)) recompute_missing,
+    EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
+      AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='recompute' AND r.evidence_revision=?)
+      AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type IN ('human_recompute','human_screen') AND v.evidence_revision=?)) finalize_missing`,
+    [projectId,cycle,projectId,cycle,rev,rev,projectId,cycle,rev,projectId,projectId,projectId,cycle,rev,projectId,cycle,rev,projectId,cycle,rev,rev]);
+  if(!g||!Number(g.has_confirmed)||Number(g.robust_missing)||Number(g.gate_job))return {interim:null};
+  if(Number(g.validation_missing)){await enqueueOnce(env,projectId,'validate_project',{interim:true},55);return {interim:'validate'};}
+  if(!Number(g.reviewer_ready))return {interim:null};   // fit_reviewer is driven by validateProject / new human evidence
+  if(Number(g.recompute_job))return {interim:null};
+  if(Number(g.recompute_missing)){await enqueueOnce(env,projectId,'recompute_project',{interim:true},65);return {interim:'recompute'};}
+  if(Number(g.finalize_missing)){await enqueueOnce(env,projectId,'finalize_recompute',{interim:true},80);return {interim:'finalize'};}
+  return {interim:null};
 }
 
 // project_cycle_stats 는 파생 캐시다. 캐시가 실제 테이블과 어긋난 것이 확인된 프로젝트·주기만 권위 테이블에서 다시 계산한다.
@@ -96,7 +165,7 @@ export async function advanceProject(env,projectId){
   const cycle=Number(p.research_cycle||1),rev=Number(p.evidence_revision||0);
   // D1 read guard: expensive candidate/run aggregates are unnecessary while a downstream batch is still in flight.
   // One indexed jobs lookup replaces repeated 128-row candidate scans on every Cron tick during compute/robust/recompute.
-  const busy=await one(env.DB,`SELECT type,phase FROM jobs WHERE project_id=? AND status IN ('queued','running') AND type IN ('compute_candidate','validate_project','recompute_project','finalize_recompute') LIMIT 1`,[projectId]);
+  const busy=await one(env.DB,`SELECT type,phase FROM jobs WHERE project_id=? AND status IN ('queued','running') AND type IN ('compute_candidate','validate_project','recompute_project','finalize_recompute') AND COALESCE(phase,'')<>'external' LIMIT 1`,[projectId]);
   if(busy){
     const ph=String(busy.phase||''); const stage=busy.type==='compute_candidate'?(ph==='historical'||ph==='stress'?'validate':ph==='recompute'?'recompute':'compute'):busy.type==='validate_project'?'validate':'recompute';
     // A long queue of exploration/confirmation jobs must not starve robust evidence
@@ -108,7 +177,13 @@ export async function advanceProject(env,projectId){
     if(busy.type==='compute_candidate' && !['historical','stress','recompute'].includes(ph)){
       robustQueued=Number((await enqueueRobustValidation(env,projectId))?.queued||0);
     }
-    await setStage(env,p,stage); return {stage,waiting:'jobs_in_flight',job_type:busy.type,phase:ph||null,robust_queued:robustQueued};
+    // Exploration/confirmation in flight must not freeze the gates of already-confirmed candidates.
+    let interim=null,stranded=0;
+    if(busy.type==='compute_candidate'&&!['recompute'].includes(ph)){
+      interim=(await advanceInterimGates(env,projectId,cycle,rev)).interim;
+      stranded=Number((await recoverStrandedCandidates(env,projectId,cycle))?.queued||0);
+    }
+    await setStage(env,p,stage); return {stage,waiting:'jobs_in_flight',job_type:busy.type,phase:ph||null,robust_queued:robustQueued,interim,stranded_recovered:stranded};
   }
   let cand=await one(env.DB,`SELECT candidate_total total,candidate_feasible feasible,candidate_active active,candidate_pending pending FROM project_cycle_stats WHERE project_id=? AND research_cycle=?`,[projectId,cycle]);
   // Recover stale zero counters before declaring the cycle finished.
@@ -152,13 +227,16 @@ export async function advanceProject(env,projectId){
     // pool is still exploring. This recovers candidates confirmed by older
     // deployments which did not schedule Historical/Stress at confirmation.
     const robustQueued=Number((await enqueueRobustValidation(env,projectId))?.queued||0);
+    const stranded=Number((await recoverStrandedCandidates(env,projectId,cycle))?.queued||0);
+    const interim=(await advanceInterimGates(env,projectId,cycle,rev)).interim;
+    const externalQueued=sweepDue(env,projectId,'external',SWEEP_MS(env))?Number((await enqueueExternalValidation(env,projectId).catch(()=>null))?.queued||0):0;
     // 재예약할 후보가 없는데 캐시가 pending 을 보고하면 캐시 드리프트일 수 있다. 권위 테이블과 다를 때만 재계산한다.
     let statsRepaired=false;
     if(!queued&&cachedPending>0){
       const real=await one(env.DB,`SELECT COUNT(*) n FROM design_candidates WHERE project_id=? AND research_cycle=? AND status='pending'`,[projectId,cycle]);
       if(Number(real?.n||0)!==cachedPending){await repairCycleStats(env,projectId,cycle);statsRepaired=true;}
     }
-    await setStage(env,p,'compute'); return {stage:'cdrs_boundary_search',active,queued,robust_queued:robustQueued,total,stats_repaired:statsRepaired,waiting:queued?'recovered_missing_jobs':'inspect_failed_jobs'};
+    await setStage(env,p,'compute'); return {stage:'cdrs_boundary_search',active,queued,robust_queued:robustQueued,stranded_recovered:stranded,interim,external_queued:externalQueued,total,stats_repaired:statsRepaired,waiting:queued||stranded?'recovered_missing_jobs':interim?'interim_gates':'inspect_failed_jobs'};
   }
   const unfinished=await jobExists(env,projectId,'compute_candidate','exploration')||await jobExists(env,projectId,'compute_candidate','refinement')||await jobExists(env,projectId,'compute_candidate','confirmation');
   if(unfinished){ await setStage(env,p,'compute'); return {stage:'cdrs_boundary_search',active,queued:1,total}; }
@@ -194,6 +272,8 @@ export async function advanceProject(env,projectId){
       return {stage:'robust',queued:queuedRobust};
     }
   }
+  // Powered BIS/ECB evidence is additive (matrix/funnel only) and never blocks the gates below.
+  if(sweepDue(env,projectId,'external',SWEEP_MS(env))){try{await enqueueExternalValidation(env,projectId);}catch(_){}}
 
   const valAgg=await all(env.DB,`SELECT v.validation_type t,v.status s,COUNT(*) c,COUNT(DISTINCT v.candidate_id) d FROM validations v LEFT JOIN design_candidates dc ON dc.id=v.candidate_id WHERE v.project_id=? AND dc.research_cycle=? AND v.validation_type IN ('robust','human_recompute','human_screen') AND v.evidence_revision=? GROUP BY v.validation_type,v.status`,[projectId,cycle,rev]);
   const robustRows=valAgg.filter(v=>v.t==='robust').reduce((a,v)=>a+Number(v.c||0),0);
@@ -311,6 +391,13 @@ export async function processJobs(env){
       // finishJob here, otherwise it would requeue this obsolete job and recreate the deadlock.
       results.push({id:job.id,type:job.type,ok:true,recovered:true,recovery});break;
     }
+    // The evidence revision moved while this job was computing. That is not a fault of the job: requeue it
+    // without spending an attempt (older builds burned max_attempts during human-trial bursts and stranded
+    // candidates as provisionally_feasible).
+    if(e.message==='compute_scope_changed_during_run'){
+      try{await run(env.DB,`UPDATE jobs SET status='queued',locked_at=NULL,attempts=MAX(0,attempts-1),run_after=?,updated_at=?,last_error='requeued_scope_changed' WHERE id=? AND status='running' AND attempts=? AND locked_at=?`,[new Date(Date.now()+30000).toISOString(),new Date().toISOString(),job.id,job.attempts,job.locked_at]);}catch(_){}
+      results.push({id:job.id,type:job.type,ok:null,deferred:true,reason:'scope_changed'});continue;
+    }
     env.RUNNER_JOB_OBSERVER?.(job.type,'job_failed',e);await finishJob(env,job,e); results.push({id:job.id,type:job.type,ok:false,error:String(e)}); } }
   return results;
 }
@@ -337,6 +424,8 @@ export async function scheduleAll(env,{process=true}={}){
   await run(env.DB,`UPDATE jobs SET priority=90,updated_at=? WHERE type='advance_project' AND status='queued' AND priority<90
     AND EXISTS(SELECT 1 FROM projects p JOIN project_cycle_stats cs ON cs.project_id=p.id AND cs.research_cycle=p.research_cycle
       WHERE p.id=jobs.project_id AND cs.candidate_pending>0)`,[new Date().toISOString()]);
+  // v0.10.14: advance evidence_revision once per human-evidence batch window (not once per answer).
+  try{await flushDeferredHumanEvidence(env);}catch(_){}
   // 완료된 프로젝트는 대상에서 제외(이전: 모든 auto_run 프로젝트에 15분마다 advance + 데이터소스 집계)
   // Two indexed EXISTS probes inside ONE bounded set query replace N per-project reads.
   const dueNow=new Date().toISOString();
@@ -365,10 +454,13 @@ export async function scheduleAll(env,{process=true}={}){
     AND EXISTS(SELECT 1 FROM definitions d WHERE d.project_id=p.id)
     AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.project_id=p.id AND r.research_cycle=p.research_cycle AND r.evidence_revision=p.evidence_revision AND r.stale_at IS NULL
       AND r.created_at>=COALESCE(cs.latest_simulation_at,r.created_at))
-    AND NOT EXISTS(SELECT 1 FROM jobs h WHERE h.project_id=p.id AND h.status IN ('queued','running')
+    AND (NOT EXISTS(SELECT 1 FROM jobs h WHERE h.project_id=p.id AND h.status IN ('queued','running')
       AND h.type IN ('compute_candidate','validate_project','recompute_project','finalize_recompute'))
+      -- v0.10.14: a permanently non-empty compute queue starved the report (stuck at an old cycle for weeks).
+      -- Allow a progress checkpoint when the newest report is older than REPORT_MAX_AGE_HOURS.
+      OR (p.created_at<? AND NOT EXISTS(SELECT 1 FROM reports r3 WHERE r3.project_id=p.id AND r3.created_at>=?)))
     AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=p.id AND j.type='generate_report' AND j.status IN ('queued','running'))
-    ORDER BY p.updated_at,p.id LIMIT 4`);
+    ORDER BY p.updated_at,p.id LIMIT 4`,(()=>{const t=new Date(Date.now()-Math.max(1,Number(env.REPORT_MAX_AGE_HOURS||12))*3600000).toISOString();return [t,t];})());
   for(const p of missingReports)await enqueueOnce(env,p.id,'generate_report',{},105);
   // 끝난 job 정리는 하루 4회(UTC 0/6/12/18시 첫 Cron)만 — 전용 인덱스를 두면 매 job 상태 변경마다 쓰기가 늘어난다.
   { const t=new Date(); if(t.getUTCHours()%6===0 && t.getUTCMinutes()<15){ try{ await pruneJobs(env); }catch(_){} } }

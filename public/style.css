@@ -1261,4 +1261,6 @@ html,body{overflow-x:clip!important}
 .funnel-step.funnel-na{background:#f0f3f6!important;color:#536478!important;box-shadow:none!important}
 .funnel-step.funnel-partial{background:linear-gradient(90deg,#d97706,#fbbf24)!important;color:#fff!important}
 .funnel-step.funnel-zero{background:linear-gradient(90deg,#be123c,#fb7185)!important;color:#fff!important}
+.funnel-step.funnel-hold{background:repeating-linear-gradient(135deg,#fef3c7,#fef3c7 10px,#fde68a 10px,#fde68a 20px)!important;color:#713f12!important;border:1px solid #f59e0b;box-shadow:none!important}
+.funnel-step.funnel-hold small{color:#78350f!important}
 .funnel-step.funnel-blocked{background:repeating-linear-gradient(135deg,#e9e7f2,#e9e7f2 8px,#dedaec 8px,#dedaec 16px)!important;color:#4b4670!important;box-shadow:none!important;border:1px dashed #b3acd1}

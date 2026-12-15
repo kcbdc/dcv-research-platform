@@ -1,3 +1,15 @@
+## v0.10.14 — Pipeline unstick & BIS power
+- Recover stranded provisionally_feasible/unresolved candidates (lost confirmation/refinement jobs froze G3–G6).
+- Interim G3–G5 for the confirmed subset; final approval still waits for the full candidate pool.
+- Human answers batched into one evidence revision per window (HUMAN_EVIDENCE_BATCH_MINUTES, default 360).
+- compute_scope_changed_during_run requeues without spending attempts.
+- EXTERNAL-POWER-v1: powered BIS/ECB re-evaluation (stress subset of ~21 episodes could never PASS); funnel shows HOLD ≠ eliminated.
+- Validation Matrix GET: per-candidate staleness, bounded inline rebuild (intermittent 503).
+- FDIC cadence floor + end-of-pass re-ranking (hourly loop); empty collect scans no longer audited.
+- Progress report regenerated when older than REPORT_MAX_AGE_HOURS even with a busy queue.
+- GitHub Actions runner: 840 s / 30 jobs / 900 D1 calls per run (was 240/5/220), workflow timeout 20 min, tunable via repo Variables.
+- Optional WORKER_HEAVY_COMPUTE for Workers Paid. Migration 0039. 384/384 tests.
+
 ## v0.10.9
 - Rebuild `project_cycle_stats` from authoritative candidate/run tables to repair legacy counter drift.
 - Clamp all materialized candidate/run counters at zero in triggers.

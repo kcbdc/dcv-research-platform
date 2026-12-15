@@ -112,6 +112,10 @@ export async function claimJobs(env, limit=4) {
   const lane=runtimeLane(env); if(lane==='none')return [];
   const remaining=env.EXTERNAL_RUNTIME==='github-actions'&&typeof env.DB.remaining==='number'?env.DB.remaining:1000000;
   let laneSql=laneSqlFor(lane);
+  // v0.10.14: on a Workers Paid plan (30 s CPU) the Worker can run the heavy lane itself. One compute job is
+  // ~60-100 ms CPU, far above the Free plan's 10 ms, so this stays opt-in. The atomic claim below prevents
+  // double execution when GitHub Actions is also running.
+  if(lane==='worker-hybrid'&&String(env.WORKER_HEAVY_COMPUTE||'')==='true')laneSql='';
   // recoverHybridStall() sets EMERGENCY_WORKER_COMPUTE when GitHub Actions never picked up queued work. The flag was
   // previously ignored, so the fallback claimed nothing. Light I/O-bound collectors may now run on the Worker.
   if(lane==='worker-hybrid'&&env.EMERGENCY_WORKER_COMPUTE==='1')laneSql=laneSql.replace(/ AND type IN \((.*)\)$/,` AND (type IN ($1) OR type='collect_project' OR (type='compute_candidate' AND phase='exploration'))`);

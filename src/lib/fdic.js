@@ -241,11 +241,17 @@ export async function collectFdicSource(env,projectId,source){
     }catch(e){errors.push({episode:link.episode_name,cert:link.cert,error:String(e.message||e)});}
   }
   const next=offset+selected.length,partial=!errors.length&&next<links.length,nextCursor=errors.length?offset:partial?next:0;
-  await run(env.DB,`UPDATE data_sources SET mapping_json=json_set(COALESCE(mapping_json,'{}'),'$.fdic_cursor',?),last_fetched_at=? WHERE id=?`,[nextCursor,partial?null:nowIso(),source.id]);
-  await audit(env,projectId,'agent',`fdic.collect.${source.kind}`,'data_source',source.id,{linked:links.length,inserted,errors:errors.length});
+  // v0.10.14: accumulate rows inserted across the multi-tick pass; re-rank once at the end of a pass and only
+  // when something changed (older builds re-ranked all episodes on every 2-link tick, ~600x/2 days, 0 rows).
+  const passInserted=Number(safeJson(source.mapping_json,{}).fdic_pass_inserted||0)+inserted;
+  await run(env.DB,`UPDATE data_sources SET mapping_json=json_set(json_set(COALESCE(mapping_json,'{}'),'$.fdic_cursor',?),'$.fdic_pass_inserted',?),last_fetched_at=? WHERE id=?`,[nextCursor,partial?passInserted:0,partial?null:nowIso(),source.id]);
+  if(inserted>0||errors.length||!partial)await audit(env,projectId,'agent',`fdic.collect.${source.kind}`,'data_source',source.id,{linked:links.length,inserted,pass_inserted:passInserted,partial,errors:errors.length});
   let reverification=null;
-  try{ reverification=await buildFdicReverificationRankings(env,projectId); }
-  catch(e){ errors.push({scope:'reverification_ranking',error:String(e.message||e)}); }
+  const ranked=await one(env.DB,`SELECT 1 x FROM fdic_reverification_rankings WHERE project_id=? LIMIT 1`,[projectId]).catch(()=>null);
+  if(!partial&&(passInserted>0||!ranked)){
+    try{ reverification=await buildFdicReverificationRankings(env,projectId); }
+    catch(e){ errors.push({scope:'reverification_ranking',error:String(e.message||e)}); }
+  }
   return {inserted,linked:links.length,processed:selected.length,partial,next_cursor:nextCursor,details,errors,reverification};
 }
 

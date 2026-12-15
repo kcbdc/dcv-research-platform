@@ -24,7 +24,7 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220}={}){
   while(Date.now()-started<seconds*1000&&completed<maxJobs&&!env.RUNNER_RATE_LIMIT_DEFERRED&&(typeof env.DB.remaining==='number'?env.DB.remaining>=60:env.DB.calls<maxCalls-80)){
    await beat();
    const results=await processJobs(env);if(!results.length)break;
-   completed+=results.filter(r=>!r.deferred).length;failures+=results.filter(r=>!r.ok&&!r.deferred).length;if(results.some(r=>r.deferred)){env.RUNNER_BUDGET_DEFERRED=true;break;}
+   completed+=results.filter(r=>!r.deferred).length;failures+=results.filter(r=>!r.ok&&!r.deferred).length;if(results.some(r=>r.deferred&&r.reason!=='scope_changed')){env.RUNNER_BUDGET_DEFERRED=true;break;}
   }
   if(typeof env.DB.remaining==='number'&&env.DB.remaining<60)env.RUNNER_BUDGET_DEFERRED=true;
   if(!env.RUNNER_BUDGET_DEFERRED&&env.AI&&env.LAB_RUN_ON_WORKER==='true'&&Date.now()-started<(seconds-50)*1000&&env.DB.calls<maxCalls-100){await heartbeatRunner(env,token);const lab=await scheduleLab(env);if(lab.error)failures++;}
@@ -39,13 +39,22 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220}={}){
   return {status:failures?'completed_with_job_errors':env.RUNNER_RATE_LIMIT_DEFERRED?'rate_limit_deferred':env.RUNNER_BUDGET_DEFERRED?'budget_deferred':pending?'work_remaining':'completed',jobs:completed,failures,progress,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0),elapsed_seconds:Math.round((Date.now()-started)/1000)};
  }catch(error){if(error.code==='D1_RATE_LIMITED')return {status:'rate_limit_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};if(error.message==='runner_api_budget_exhausted')return {status:'budget_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};primaryError=error;error.stage||='processing_jobs';throw error;}finally{try{if(env.DB.withControl)await env.DB.withControl(()=>releaseRunner(env,token,completed-failures));else await releaseRunner(env,token,completed-failures);}catch(error){if(primaryError||env.RUNNER_RATE_LIMIT_DEFERRED||error.code==='D1_RATE_LIMITED')console.error(JSON.stringify({...safeDiagnostic(error),stage:'release_runner_lease'}));else{error.stage='release_runner_lease';throw error;}}}
 }
+// v0.10.14: runner throughput is configurable (GitHub repository Variables → workflow env).
+// Defaults raised from 240 s / 5 jobs / 220 D1 calls (≈5 compute jobs per run) to 840 s / 30 jobs / 900 calls.
+// D1 pacing (1 call per 1.25 s) and the 429 back-off are unchanged; the run simply lasts longer when work is queued
+// and still exits immediately when the queue is empty.
+export function runnerLimits(e=process.env){
+ const n=(v,d,lo,hi)=>{const x=Number(v);return Number.isFinite(x)&&x>0?Math.max(lo,Math.min(hi,Math.floor(x))):d;};
+ return {seconds:n(e.DCV_RUNNER_SECONDS,840,60,3300),maxJobs:n(e.DCV_RUNNER_MAX_JOBS,30,1,500),maxCalls:n(e.DCV_RUNNER_MAX_CALLS,900,100,5000)};
+}
 async function main(){
  let stage='load_configuration';try{
  const cfg=JSON.parse(fs.readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8'));
  stage='validate_secrets';
  const credentials=runnerCredentials(process.env,cfg.d1_databases[0].database_id);
  const {accountId:CF_ACCOUNT_ID,aiToken:CF_AI_API_TOKEN}=credentials;
- const DB=createD1Rest({...credentials,maxCalls:220});
+ const limits=runnerLimits();console.log(JSON.stringify({stage:'runner_limits',...limits}));
+ const DB=createD1Rest({...credentials,maxCalls:limits.maxCalls});
  stage='preflight_d1';await preflightD1(DB);console.log('D1 preflight OK: connection and required tables verified.');
  const env={...cfg.vars,DB,COMPUTE_EXECUTOR:'hybrid',EXTERNAL_RUNTIME:'github-actions',MAX_JOBS_PER_TICK:'1',RUNNER_CODE_REVISION:process.env.GITHUB_SHA||'local',ECOS_API_KEY:process.env.ECOS_API_KEY,OPENFISCAL_API_KEY:process.env.OPENFISCAL_API_KEY,BOJO_API_KEY:process.env.BOJO_API_KEY,FDIC_API_KEY:process.env.FDIC_API_KEY};
  env.RUNNER_JOB_OBSERVER=(type,stage,error)=>console.log(JSON.stringify({stage,job_type:type,d1_api_calls:DB.calls,d1_rows_read:Number(DB.rowsRead||0),...(error?{diagnostic:safeDiagnostic(error)}:{})}));
@@ -53,7 +62,7 @@ async function main(){
   const r=await fetch(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/run/${model}`,{method:'POST',headers:{authorization:`Bearer ${CF_AI_API_TOKEN}`,'content-type':'application/json'},body:JSON.stringify(input),signal:AbortSignal.timeout(55000)});
   const j=await r.json();if(!r.ok||j.success===false)throw new Error(`Workers AI REST failed (${r.status})`);return j.result;
  }};
- stage='acquire_and_process_jobs';const result=await runActions(env);console.log(JSON.stringify(result));if(result.failures)process.exitCode=1;
+ stage='acquire_and_process_jobs';const result=await runActions(env,limits);console.log(JSON.stringify(result));if(result.failures)process.exitCode=1;
  }catch(error){error.stage||=stage;throw error;}
 }
 if(process.argv[1]===fileURLToPath(import.meta.url))main().catch(error=>{console.error('Actions runner failed: '+JSON.stringify(safeDiagnostic(error)));process.exitCode=1;});

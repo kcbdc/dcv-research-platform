@@ -158,8 +158,12 @@ export async function buildThesisData(env, projectId) {
     const syn = wrapStatus(withNoninferiority(classToStatusCode(sr.validation_groups?.Synthetic?.classification||sr.classification),sr,{exact:true}), { source:'confirmation_phase',measurements:evidenceMetrics(syntheticRun,sr,'Synthetic') });
     const pick=(g,pred)=>{const c=stressResult.validation_groups?.[g]?.classification;const measurements=evidenceMetrics(null,stressResult,g,pred);if(c)return wrapStatus(withNoninferiority(classToStatusCode(c),stressResult,{exact:false}),{source:'validation_group',measurements});const z=subsetScenarioStatus(stressResult,constraints,pred);return wrapStatus(z.code,{...z,measurements});};
     const adv = pick('Adversarial',k=>!/^official_(bis|ecb)_/i.test(k));
-    const bis = pick('BIS',k=>/^official_bis_/i.test(k));
-    const ecb = pick('ECB',k=>/^official_ecb_/i.test(k));
+    // v0.10.14: powered external phase (EXTERNAL-POWER-v1) first; the ~21-episode stress subset is only a fallback
+    // and its HOLD is labelled UNDERPOWERED (it cannot clear loss_exceed_max under the familywise bound).
+    const extRun = byCandPhase.get(`${candId}|external`), extResult = safeJson(extRun?.result_json,{});
+    const pickExternal=(g,pred)=>{const c=extResult.validation_groups?.[g]?.classification;if(c){const m=extResult.validation_groups[g].metrics||{};return wrapStatus(withNoninferiority(classToStatusCode(c),extResult,{exact:false}),{source:'external_powered',measurements:{count:Number(m.n||0),loss_mean:m.loss_mean??null,fp_rate:m.fp_rate??null,fn_rate:m.fn_rate??null,review_burden:m.review_burden??null,recovery_time:m.recovery_time??null}});}const x=pick(g,pred);return x.code==='HOLD'?{...x,reason:x.reason||'UNDERPOWERED_STRESS_SUBSET'}:x;};
+    const bis = pickExternal('BIS',k=>/^official_bis_/i.test(k));
+    const ecb = pickExternal('ECB',k=>/^official_ecb_/i.test(k));
     const hv=humanValidation.get(candId)||humanScreen.get(candId),humanResult=safeJson(hv?.result_json,{}),hm=humanResult.metrics||humanResult;
     // Synthetic-confirmed but no human verdict yet = HOLD (pending human evidence), same as the Matrix API; never NA/PASS by default.
     const humanPending=!hv&&syn.code==='PASS';
@@ -206,7 +210,7 @@ export async function buildThesisData(env, projectId) {
     summary: matrixSummary,
     displayed_rows: matrixRows.length,
     total_candidates: cands.length,
-    note: 'Historical/Synthetic use phase classifications. Adversarial/BIS/ECB are derived from stress-scenario subsets; when scenario-level classifications are absent, stored scenario metrics are checked against current loss/false-positive/false-negative/review-burden/recovery-time constraints when available. Human uses the latest current evidence_revision human_recompute validation.'
+    note: 'Historical/Synthetic use phase classifications. BIS/ECB use the powered external phase (EXTERNAL-POWER-v1) when available, otherwise the stress-scenario subset (HOLD there = underpowered). Adversarial is derived from stress-scenario subsets; when scenario-level classifications are absent, stored scenario metrics are checked against current loss/false-positive/false-negative/review-burden/recovery-time constraints when available. Human uses the latest current evidence_revision human_recompute validation.'
   };
 
   // Figure 7: strict cumulative survival funnel. A candidate advances only when it PASSes

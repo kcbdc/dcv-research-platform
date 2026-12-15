@@ -8,7 +8,9 @@ const validationStatus=v=>v==='CONFIRM'?'PASS':v==='REJECT'?'FAIL':v==='HOLD'?'H
 // Bump when the status rules change so cached matrix rows are rebuilt once from stored evidence.
 // v2: Human is evaluated for every Synthetic-passing candidate (human_screen) and phase-level
 //     non-inferiority contrasts are no longer ignored by the per-group statuses.
-export const MATRIX_RULES_VERSION=4;
+// v5: BIS/ECB use the powered 'external' phase (EXTERNAL-POWER-v1) when present; a HOLD that comes only from
+//     the ~21-episode stress subset is labelled UNDERPOWERED instead of being shown as a verdict.
+export const MATRIX_RULES_VERSION=5;
 
 // Phase-level non-inferiority (candidate vs matched K0 baseline) is stored in result.noninferiority and
 // is already part of result.classification, but validation_groups[*].classification is computed before it.
@@ -55,6 +57,18 @@ function scenarioGate(result,group,predicate,constraints){
   return withNoninferiority(codes.every(c=>c==='PASS')?'PASS':'HOLD',result,{exact:false});
 }
 
+// BIS/ECB layer: powered external run first; stress subset only as a fallback.
+function externalLayer(ext,stress,group,predicate,constraints){
+  const g=ext?.validation_groups?.[group];
+  if(g?.classification){
+    const status=withNoninferiority(classStatus(g.classification),ext,{exact:false});
+    return {status,detail:{source:'external_powered',method:ext.external_power?.method||'EXTERNAL-POWER-v1',episodes:Number(g.metrics?.n||0),per_group_target:ext.external_power?.per_group_target??null,mapping:ext.external_power?.groups?.[group]?.mapping||null,classification:g.classification,metrics:g.metrics||null,constraints:g.constraints||null}};
+  }
+  const status=scenarioGate(stress,group,predicate,constraints);
+  const sg=stress?.validation_groups?.[group]||null;
+  const n=Number(sg?.metrics?.n||0);
+  return {status,detail:sg?{source:'stress_subset',episodes:n,classification:sg.classification,metrics:sg.metrics||null,constraints:sg.constraints||null,reason:status==='HOLD'?'UNDERPOWERED_STRESS_SUBSET':undefined}:(status==='NA'?null:{source:'stress_subset',reason:status==='HOLD'?'UNDERPOWERED_STRESS_SUBSET':undefined})};
+}
 function overall(row){
   const xs=DIMS.map(k=>row[k.toLowerCase()+'_status']).filter(x=>x&&x!=='NA');
   if(xs.includes('FAIL'))return 'FAIL';
@@ -64,22 +78,24 @@ function overall(row){
   return 'NA';
 }
 function latestByCandidate(rows){const m=new Map();for(const r of rows)if(!m.has(`${r.candidate_id}|${r.phase}`))m.set(`${r.candidate_id}|${r.phase}`,r);return m;}
-export async function refreshValidationMatrix(env,projectId,{candidateId=null}={}){
+export async function refreshValidationMatrix(env,projectId,{candidateId=null,candidateIds=null}={}){
+  const scoped=candidateId?[candidateId]:Array.isArray(candidateIds)?[...new Set(candidateIds.map(String))]:null;
+  const scopeJson=scoped?JSON.stringify(scoped):null;
   const p=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]);
   if(!p)throw new Error('project_not_found');
   const cycle=Number(p.research_cycle||1),rev=Number(p.evidence_revision||0);
-  const cands=candidateId
-    ?await all(env.DB,`SELECT id FROM design_candidates WHERE project_id=? AND research_cycle=? AND id=?`,[projectId,cycle,candidateId])
+  const cands=scoped
+    ?await all(env.DB,`SELECT id FROM design_candidates WHERE project_id=? AND research_cycle=? AND id IN (SELECT value FROM json_each(?)) ORDER BY id`,[projectId,cycle,scopeJson])
     :await all(env.DB,`SELECT id FROM design_candidates WHERE project_id=? AND research_cycle=? ORDER BY id`,[projectId,cycle]);
   const config=await one(env.DB,`SELECT constraints_json FROM project_config WHERE project_id=?`,[projectId]);
   const constraints=safeJson(config?.constraints_json,{});
   if(!cands.length)return {rows:0,cycle,revision:rev};
-  const runs=await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress') AND (? IS NULL OR r.candidate_id=?) ORDER BY r.created_at DESC`,[projectId,cycle,rev,candidateId,candidateId]);
-  const targetIds=candidateId?new Set([candidateId]):null;
+  const runs=await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') AND (? IS NULL OR r.candidate_id IN (SELECT value FROM json_each(?))) ORDER BY r.created_at DESC`,[projectId,cycle,rev,scopeJson,scopeJson]);
+  const targetIds=scoped?new Set(scoped):null;
   const runMap=latestByCandidate(targetIds?runs.filter(r=>targetIds.has(r.candidate_id)):runs);
   // Human gate: 'human_recompute' (robust-confirmed candidates, drives approval) wins over 'human_screen'
   // (same current-revision reviewer-model recompute for every other Synthetic-passing candidate, display only).
-  const humans=await all(env.DB,`SELECT candidate_id,validation_type,status,result_json FROM validations WHERE project_id=? AND evidence_revision=? AND validation_type IN ('human_recompute','human_screen') AND (? IS NULL OR candidate_id=?) ORDER BY created_at DESC`,[projectId,rev,candidateId,candidateId]);
+  const humans=await all(env.DB,`SELECT candidate_id,validation_type,status,result_json FROM validations WHERE project_id=? AND evidence_revision=? AND validation_type IN ('human_recompute','human_screen') AND (? IS NULL OR candidate_id IN (SELECT value FROM json_each(?))) ORDER BY created_at DESC`,[projectId,rev,scopeJson,scopeJson]);
   const humanMap=new Map();
   for(const h of humans){
     if(targetIds&&!targetIds.has(h.candidate_id))continue;
@@ -97,14 +113,15 @@ export async function refreshValidationMatrix(env,projectId,{candidateId=null}={
   const humanFailed=fit?.action==='reviewer.fit.fail'&&fitDetail.cycle===cycle&&fitDetail.revision===rev;
   const ts=nowIso(),stmts=[];let pass=0,fail=0,hold=0,partial=0;
   for(const c of cands){
-    const conf=safeJson(runMap.get(`${c.id}|confirmation`)?.result_json,{}),hist=safeJson(runMap.get(`${c.id}|historical`)?.result_json,{}),stress=safeJson(runMap.get(`${c.id}|stress`)?.result_json,{}),h=humanMap.get(c.id);
+    const conf=safeJson(runMap.get(`${c.id}|confirmation`)?.result_json,{}),hist=safeJson(runMap.get(`${c.id}|historical`)?.result_json,{}),stress=safeJson(runMap.get(`${c.id}|stress`)?.result_json,{}),extRun=runMap.get(`${c.id}|external`),ext=extRun?safeJson(extRun.result_json,{}):null,h=humanMap.get(c.id);
+    const bisLayer=externalLayer(ext,stress,'BIS',k=>/^official_bis_/i.test(k),constraints),ecbLayer=externalLayer(ext,stress,'ECB',k=>/^official_ecb_/i.test(k),constraints);
     const groups=stress.validation_groups||{};
     const row={
       synthetic_status:withNoninferiority(classStatus(conf.validation_groups?.Synthetic?.classification||conf.classification),conf,{exact:true}),
       historical_status:withNoninferiority(classStatus(hist.validation_groups?.Historical?.classification||hist.classification),hist,{exact:true}),
       adversarial_status:scenarioGate(stress,'Adversarial',k=>!/^official_(bis|ecb)_/i.test(k),constraints),
-      bis_status:scenarioGate(stress,'BIS',k=>/^official_bis_/i.test(k),constraints),
-      ecb_status:scenarioGate(stress,'ECB',k=>/^official_ecb_/i.test(k),constraints),
+      bis_status:bisLayer.status,
+      ecb_status:ecbLayer.status,
       human_status:'NA'
     };
     // Human: real verdict when a recompute/screen row exists. A Synthetic-passing candidate without one is
@@ -119,7 +136,7 @@ export async function refreshValidationMatrix(env,projectId,{candidateId=null}={
     }
     row.overall_status=overall(row);
     if(row.overall_status==='PASS')pass++;else if(row.overall_status==='FAIL')fail++;else if(row.overall_status==='HOLD')hold++;else partial++;
-    const detail={failed_dimensions:DIMS.filter(k=>row[k.toLowerCase()+'_status']==='FAIL'),pending_dimensions:DIMS.filter(k=>['HOLD','NA'].includes(row[k.toLowerCase()+'_status'])),synthetic:conf.validation_groups?.Synthetic||null,historical:hist.validation_groups?.Historical||null,adversarial:groups.Adversarial||null,bis:groups.BIS||null,ecb:groups.ECB||null,human:humanDetail,rules_version:MATRIX_RULES_VERSION};
+    const detail={failed_dimensions:DIMS.filter(k=>row[k.toLowerCase()+'_status']==='FAIL'),pending_dimensions:DIMS.filter(k=>['HOLD','NA'].includes(row[k.toLowerCase()+'_status'])),synthetic:conf.validation_groups?.Synthetic||null,historical:hist.validation_groups?.Historical||null,adversarial:groups.Adversarial||null,bis:bisLayer.detail,ecb:ecbLayer.detail,human:humanDetail,rules_version:MATRIX_RULES_VERSION};
     stmts.push(env.DB.prepare(`INSERT INTO candidate_validation_matrix(id,project_id,candidate_id,research_cycle,evidence_revision,synthetic_status,historical_status,adversarial_status,bis_status,ecb_status,human_status,overall_status,detail_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,candidate_id,research_cycle,evidence_revision) DO UPDATE SET synthetic_status=excluded.synthetic_status,historical_status=excluded.historical_status,adversarial_status=excluded.adversarial_status,bis_status=excluded.bis_status,ecb_status=excluded.ecb_status,human_status=excluded.human_status,overall_status=excluded.overall_status,detail_json=excluded.detail_json,updated_at=excluded.updated_at`).bind(uid('vmat'),projectId,c.id,cycle,rev,row.synthetic_status,row.historical_status,row.adversarial_status,row.bis_status,row.ecb_status,row.human_status,row.overall_status,JSON.stringify(detail),ts));
   }
   for(let i=0;i<stmts.length;i+=50)await env.DB.batch(stmts.slice(i,i+50));
@@ -132,39 +149,25 @@ export async function getValidationMatrix(env,projectId){
   const p=await one(env.DB,`SELECT name,research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]);if(!p)throw new Error('project_not_found');
   const currentCycle=Number(p.research_cycle||1),currentRev=Number(p.evidence_revision||0);
   let cycle=currentCycle,rev=currentRev,rows=await matrixRows(env,projectId,cycle,rev),stale=false,snapshotUpdatedAt=null;
-  // Matrix is a derived D1 cache, not the source of truth. A migration (0024),
-  // interrupted G3, or new run arriving before G3 can leave it empty/stale.
-  // Reconcile on GET only when authoritative candidate/run/human evidence changed.
-  const source=await one(env.DB,`SELECT
-    (SELECT COUNT(*) FROM design_candidates WHERE project_id=? AND research_cycle=?) candidates,
-    (SELECT MAX(r.created_at) FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id
-      WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress')) latest_run,
-    (SELECT MAX(v.created_at) FROM validations v JOIN design_candidates c ON c.id=v.candidate_id
-      WHERE v.project_id=? AND c.research_cycle=? AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen')) latest_human`,
-    [projectId,currentCycle,projectId,currentCycle,currentRev,projectId,currentCycle,currentRev]);
-  const cachedTime=rows.reduce((m,r)=>m===null||String(r.updated_at||'')<m?String(r.updated_at||''):m,null)||'';
-  const newEvidence=[source?.latest_run,source?.latest_human].some(t=>String(t||'')>cachedTime);
-  // Deployment upgrades may add scenario-level interpretation without changing
-  // run timestamps. Rebuild a legacy NA-only cache once from stored stress evidence.
-  let legacyScenarioCache=false;
-  if(rows.some(r=>r.adversarial_status==='NA'||r.bis_status==='NA'||r.ecb_status==='NA')){
-    const stressRows=await all(env.DB,`SELECT r.candidate_id,r.result_json FROM simulation_runs r
-      JOIN design_candidates c ON c.id=r.candidate_id
-      WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase='stress'
-      ORDER BY r.created_at DESC`,[projectId,currentCycle,currentRev]);
-    const latest=new Map();for(const r of stressRows)if(!latest.has(r.candidate_id))latest.set(r.candidate_id,safeJson(r.result_json,{}));
-    legacyScenarioCache=rows.some(row=>{
-      const result=latest.get(row.candidate_id);if(!result)return false;
-      return [['adversarial',k=>!/^official_(bis|ecb)_/i.test(k)],['bis',k=>/^official_bis_/i.test(k)],['ecb',k=>/^official_ecb_/i.test(k)]].some(([gate,pred])=>
-        row[gate+'_status']==='NA' && Object.keys(result.scenario_scores||{}).some(pred));
-    });
-  }
-
-  // Rows cached by an older rule set (e.g. Human always N/A for non-robust candidates) are rebuilt once
-  // from stored evidence; refreshed rows carry rules_version so this cannot loop.
-  const legacyRules=rows.some(r=>Number(safeJson(r.detail_json,{}).rules_version||0)!==MATRIX_RULES_VERSION);
-  if(Number(source?.candidates||0)>0 && (rows.length!==Number(source.candidates)||newEvidence||legacyScenarioCache||legacyRules)){
-    await refreshValidationMatrix(env,projectId);
+  // Matrix is a derived D1 cache, not the source of truth. A migration (0024), interrupted G3, or new run
+  // arriving before G3 can leave it empty/stale.
+  // v0.10.14 (503 fix): staleness is decided PER CANDIDATE in SQL. Older builds compared the newest run with
+  // the OLDEST cached row (per-candidate refreshes never advance that minimum), so practically every GET
+  // rebuilt all 192 rows, and a "legacy NA" probe loaded every stress result_json into the Worker. Both blew
+  // the CPU limit (intermittent 503). Now at most MATRIX_INLINE_REFRESH candidates are rebuilt per request.
+  const legacyRuleIds=rows.filter(r=>Number(safeJson(r.detail_json,{}).rules_version||0)!==MATRIX_RULES_VERSION).map(r=>r.candidate_id);
+  const staleRows=await all(env.DB,`SELECT c.id FROM design_candidates c
+    LEFT JOIN candidate_validation_matrix m ON m.project_id=c.project_id AND m.candidate_id=c.id AND m.research_cycle=? AND m.evidence_revision=?
+    WHERE c.project_id=? AND c.research_cycle=? AND (m.candidate_id IS NULL
+      OR EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') AND r.created_at>m.updated_at)
+      OR EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') AND v.created_at>m.updated_at))
+    LIMIT 500`,[currentCycle,currentRev,projectId,currentCycle,currentRev,currentRev]);
+  const staleIds=[...new Set([...staleRows.map(r=>r.id),...legacyRuleIds])];
+  const inlineLimit=Math.max(1,Number(env.MATRIX_INLINE_REFRESH||40));
+  let pendingRefresh=0;
+  if(staleIds.length){
+    const batch=staleIds.slice(0,inlineLimit);pendingRefresh=staleIds.length-batch.length;
+    await refreshValidationMatrix(env,projectId,{candidateIds:batch});
     rows=await matrixRows(env,projectId,currentCycle,currentRev);
   }
   // A new revision can contain placeholder NA rows. Treat them as not yet validated,
@@ -178,5 +181,5 @@ export async function getValidationMatrix(env,projectId){
   const summary={total:rows.length,PASS:0,PARTIAL:0,HOLD:0,FAIL:0,NA:0,dimensions:{}};
   for(const k of DIMS)summary.dimensions[k]={PASS:0,HOLD:0,FAIL:0,NA:0};
   for(const r of rows){summary[r.overall_status]=(summary[r.overall_status]||0)+1;for(const k of DIMS){const s=r[k.toLowerCase()+'_status']||'NA';summary.dimensions[k][s]=(summary.dimensions[k][s]||0)+1;}}
-  return {project_id:projectId,project_name:p.name||projectId,cycle,revision:rev,current_cycle:currentCycle,current_revision:currentRev,stale,stale_reason:stale?'CURRENT_REVISION_REVALIDATION_PENDING':null,snapshot_updated_at:snapshotUpdatedAt,served_at:nowIso(),generated_at:snapshotUpdatedAt||nowIso(),basis:stale?'LAST_KNOWN_VALID_SNAPSHOT':'CURRENT_PROJECT_ONLY',dimensions:DIMS,summary,rows:rows.map(r=>({...r,detail:safeJson(r.detail_json,{})}))};
+  return {refresh_pending:pendingRefresh,project_id:projectId,project_name:p.name||projectId,cycle,revision:rev,current_cycle:currentCycle,current_revision:currentRev,stale,stale_reason:stale?'CURRENT_REVISION_REVALIDATION_PENDING':null,snapshot_updated_at:snapshotUpdatedAt,served_at:nowIso(),generated_at:snapshotUpdatedAt||nowIso(),basis:stale?'LAST_KNOWN_VALID_SNAPSHOT':'CURRENT_PROJECT_ONLY',dimensions:DIMS,summary,rows:rows.map(r=>({...r,detail:safeJson(r.detail_json,{})}))};
 }

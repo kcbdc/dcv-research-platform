@@ -1,5 +1,5 @@
 import {executeFinal} from './research_final.js';
-import { claimJobs, finishJob, enqueue, enqueueOnce, enqueueMany, pruneJobs, wakeDueJobs, all, one, run, audit } from './db.js';
+import { claimJobs, finishJob, enqueue, enqueueOnce, enqueueMany, pruneJobs, wakeDueJobs, all, one, run, audit, latestReviewerFit } from './db.js';
 import { ensureFrozenProtocol } from './rigor.js';
 import { defineProject } from './define.js';
 import { collectProject } from './collectors.js';
@@ -154,7 +154,7 @@ export async function advanceProject(env,projectId){
     const model=await one(env.DB,`SELECT 1 x FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? UNION ALL SELECT 1 x FROM design_candidates WHERE project_id=? AND research_cycle=? AND status='pending' LIMIT 1`,[projectId,Number(p.research_cycle||1),Number(p.evidence_revision||0),projectId,Number(p.research_cycle||1)]);
     if(!model){
       if((p.reviewer_last_observed_at??'')===p.reviewer_hold_marker){
-        const fit=await one(env.DB,`SELECT action,detail_json FROM audit_log WHERE project_id=? AND action IN ('reviewer.fit.fail','reviewer.fit.hold','reviewer.fit.complete') ORDER BY created_at DESC,id DESC LIMIT 1`,[projectId]);
+        const fit=await latestReviewerFit(env,projectId);
         if(fit?.action==='reviewer.fit.fail')return {stage:'human_review',decision:'FAIL',reason:'human_discrimination_acceptance_not_met'};
         if(!fit||fit?.detail_json?.includes('human_sample_or_interval_incomplete'))return {stage:'human_review',waiting:'no_new_reviewer_observations'};
         await run(env.DB,`UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?`,[projectId]);p.reviewer_hold_marker=null;
@@ -370,7 +370,7 @@ export async function processJobs(env){
   if(env.COMPUTE_EXECUTOR==='github-actions'&&env.EXTERNAL_RUNTIME!=='github-actions')return [{status:'waiting_for_github_actions'}];
   const jobs=await claimJobs(env,1); const results=[];
   for(const job of jobs){ env.RUNNER_JOB_OBSERVER?.(job.type,'job_started');try{ const out=await execute(env,job); await finishJob(env,job);env.RUNNER_JOB_OBSERVER?.(job.type,'job_completed'); results.push({id:job.id,type:job.type,ok:true,out}); } catch(e){
-    if(e.code==='D1_RATE_LIMITED'&&env.DB.withControl){
+    if((e.code==='D1_RATE_LIMITED'||e.code==='D1_DAILY_LIMIT')&&env.DB.withControl){
       // Rate limiting is transient. Never call finishJob (which spends failure attempts).
       // Try to return the claimed job to the queue using the cleanup reserve. If D1 is
       // still throttled, leave it running for the existing stale-lock recovery mechanism.

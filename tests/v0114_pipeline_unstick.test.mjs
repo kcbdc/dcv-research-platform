@@ -222,9 +222,9 @@ test('v0.10.14 end-to-end: lost confirmation jobs no longer freeze the pipeline 
 
 test('v0.10.14 Actions runner limits are raised and configurable', async () => {
   const { runnerLimits } = await import('../scripts/actions-runner.mjs');
-  assert.deepEqual(runnerLimits({}), { seconds: 840, maxJobs: 30, maxCalls: 900 });
-  assert.deepEqual(runnerLimits({ DCV_RUNNER_SECONDS: '300', DCV_RUNNER_MAX_JOBS: '10', DCV_RUNNER_MAX_CALLS: '400' }), { seconds: 300, maxJobs: 10, maxCalls: 400 });
-  assert.deepEqual(runnerLimits({ DCV_RUNNER_SECONDS: '99999', DCV_RUNNER_MAX_JOBS: 'x' }), { seconds: 3300, maxJobs: 30, maxCalls: 900 });
+  assert.deepEqual(runnerLimits({}), { seconds: 840, maxJobs: 30, maxCalls: 900, maxRows: 400000 });
+  assert.deepEqual(runnerLimits({ DCV_RUNNER_SECONDS: '300', DCV_RUNNER_MAX_JOBS: '10', DCV_RUNNER_MAX_CALLS: '400' }), { seconds: 300, maxJobs: 10, maxCalls: 400, maxRows: 400000 });
+  assert.deepEqual(runnerLimits({ DCV_RUNNER_SECONDS: '99999', DCV_RUNNER_MAX_JOBS: 'x' }), { seconds: 3300, maxJobs: 30, maxCalls: 900, maxRows: 400000 });
   const wf = fs.readFileSync('.github/workflows/dcv-research.yml', 'utf8');
   assert.match(wf, /timeout-minutes: 20/);
   assert.match(wf, /DCV_RUNNER_SECONDS: \$\{\{ vars\.DCV_RUNNER_SECONDS \|\| '840' \}\}/);
@@ -260,4 +260,20 @@ test('v0.10.14 lab self-heal: old deadline, permanent attention and daily AI quo
   const c = DB.raw.prepare(`SELECT next_run_at,last_error,status FROM lab_campaigns`).get();
   assert.match(c.last_error, /^AI_DAILY_QUOTA/); assert.equal(c.status, 'active');
   assert.equal(c.next_run_at, nextAiQuotaReset());
+});
+
+test('v0.10.14 reviewer-fit lookup uses the (project_id,action,created_at) index, not a full audit scan', async () => {
+  const { LATEST_FIT_SQL, latestReviewerFit } = await import('../src/lib/db.js');
+  const DB = makeDb();
+  const plan = DB.raw.prepare('EXPLAIN QUERY PLAN ' + LATEST_FIT_SQL).all('p', 'p', 'p').map(x => x.detail).join(' | ');
+  assert.match(plan, /idx_audit_project_action_time \(project_id=\? AND action=\?\)/);
+  assert.doesNotMatch(plan, /SEARCH audit_log USING INDEX idx_audit_project \(project_id=\?\)/);
+  const ins = DB.raw.prepare(`INSERT INTO audit_log(id,project_id,actor,action,entity_type,entity_id,detail_json,created_at) VALUES(?,?,?,?,?,?,?,?)`);
+  ins.run('a1', 'p', 'agent', 'reviewer.fit.hold', 'p', 'p', '{"n":1}', '2026-11-01T00:00:00.000Z');
+  ins.run('a2', 'p', 'agent', 'reviewer.fit.complete', 'p', 'p', '{"n":2}', '2026-11-02T00:00:00.000Z');
+  ins.run('a3', 'p', 'agent', 'collect.complete', 'p', 'p', '{}', '2026-12-01T00:00:00.000Z');
+  assert.equal((await latestReviewerFit({ DB }, 'p')).action, 'reviewer.fit.complete');
+  const { diagnoseD1 } = await import('../scripts/lib/runner-diagnostics.mjs');
+  const e = diagnoseD1(400, { success: false, errors: [{ code: 7500, message: 'D1 DB exceeded its daily rows read limit' }] });
+  assert.equal(e.code, 'D1_DAILY_LIMIT');
 });

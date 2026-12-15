@@ -1,5 +1,5 @@
 import {clusterBootstrapGrouped} from './reviewer.js';
-import { all, one } from './db.js';
+import { all, one, latestReviewerFit } from './db.js';
 import { safeJson, hashString, APP_VERSION, nowIso } from './util.js';
 import { wilson } from './stats.js';
 import { empiricalReadiness, loadEmpiricalCalibration } from './empirical.js';
@@ -149,7 +149,7 @@ export async function buildThesisData(env, projectId) {
     if (v.validation_type === 'human_screen' && Number(v.evidence_revision || 0) === rev && !humanScreen.has(v.candidate_id)) humanScreen.set(v.candidate_id, v);
     if (v.validation_type === 'robust' && !robustValidation.has(v.candidate_id)) robustValidation.set(v.candidate_id, v);
   }
-  const fit=await one(env.DB,`SELECT action,detail_json FROM audit_log WHERE project_id=? AND action IN ('reviewer.fit.fail','reviewer.fit.hold','reviewer.fit.complete') ORDER BY created_at DESC,id DESC LIMIT 1`,[projectId]);
+  const fit=await latestReviewerFit(env,projectId);
   const fitDetail=safeJson(fit?.detail_json,{}),humanFailed=fit?.action==='reviewer.fit.fail'&&fitDetail.cycle===cycle&&fitDetail.revision===rev;
   const candidateStageSnapshot = (candId) => {
     const historicalRun = byCandPhase.get(`${candId}|historical`), syntheticRun = byCandPhase.get(`${candId}|confirmation`), stressRun = byCandPhase.get(`${candId}|stress`);

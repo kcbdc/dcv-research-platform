@@ -9,7 +9,7 @@
 - Progress report regenerated when older than REPORT_MAX_AGE_HOURS even with a busy queue.
 - GitHub Actions runner: 840 s / 30 jobs / 900 D1 calls per run (was 240/5/220), workflow timeout 20 min, tunable via repo Variables.
 - AI lab self-heal: sync expired campaign deadline to LAB_DEADLINE_AT, auto-resume 'attention' after cooldown, reset error_count on skipped tasks, wait for the Workers AI daily reset instead of 30-min polling, status diagnosis, optional LAB_REVIEW_AI_MODEL.
-- Optional WORKER_HEAVY_COMPUTE for Workers Paid. Migration 0039. 385/385 tests.
+- Optional WORKER_HEAVY_COMPUTE for Workers Paid. Migrations 0039, 0040 (audit_log action index; reviewer-fit lookup no longer scans ~53k audit rows per job). D1 engine message surfaced; D1 daily limit deferred, not failed; per-run row-read cap. 386/386 tests.
 
 ## v0.10.9
 - Rebuild `project_cycle_stats` from authoritative candidate/run tables to repair legacy counter drift.

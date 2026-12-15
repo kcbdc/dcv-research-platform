@@ -11,7 +11,12 @@ export function diagnoseD1(status,json){
  else if(status===429){code='D1_RATE_LIMITED';message='Cloudflare rate limit reached; rerun after backoff.';}
  else if(errors.some(e=>/UNIQUE constraint failed:\s*research_protocols\.project_id,\s*research_protocols\.version/i.test(String(e.message||'')))){code='PROTOCOL_VERSION_CONFLICT';message='Protocol version collided across research cycles. Apply the protocol version allocation fix.';}
  else if(missing){code='D1_SCHEMA_MISSING';message=`Missing database ${missing[1]}: ${missing[2]}. Apply remote migrations to the platform DB.`;}
- return new RunnerError(code,message,{http_status:status,cloudflare_codes:codes});
+ // v0.10.14: keep a short, sanitized SQLite/D1 message (no SQL parameters are part of these messages) so
+ // operators can tell a schema bug from a quota stop. Anything token-like is masked.
+ // Only database-engine messages are kept, never for auth/lookup failures (those may echo credentials).
+ const d1Message=[401,403,404].includes(status)?'':errors.map(e=>String(e.message||'')).filter(m=>/SQLITE|D1_|no such|constraint|exceeded|limit|syntax|too many|too big|overloaded|reset/i.test(m)).join(' | ').replace(/[A-Za-z0-9_-]{32,}/g,'[masked]').slice(0,240);
+ if(/exceeded|daily limit|rows (read|written)|quota/i.test(d1Message)&&code==='D1_REQUEST_FAILED'){code='D1_DAILY_LIMIT';message='D1 plan limit reached (rows read/written per day). Work resumes after the 00:00 UTC reset; jobs are deferred, not failed.';}
+ return new RunnerError(code,message,{http_status:status,cloudflare_codes:codes,d1_message:d1Message||undefined});
 }
 export function safeDiagnostic(error){
  if(error instanceof RunnerError)return {code:error.code,message:error.safeMessage,...error.details,stage:error.stage||'unknown'};

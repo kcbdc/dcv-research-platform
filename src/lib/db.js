@@ -10,6 +10,13 @@ export async function audit(env, projectId, actor, action, entityType=null, enti
     [uid('audit'), projectId, actor, action, entityType, entityId, JSON.stringify(detail), nowIso()]);
 }
 
+// v0.10.14: latest reviewer-fit audit row via (project_id,action,created_at) index seeks (migration 0040).
+// The old form (action IN (...) ORDER BY created_at DESC,id DESC) walked every audit row of the project
+// (~53,000) on every matrix refresh — ~50k D1 rows read per compute job, exhausting the daily read quota.
+const FIT_ACTIONS=['reviewer.fit.fail','reviewer.fit.hold','reviewer.fit.complete'];
+export const LATEST_FIT_SQL=`SELECT action,detail_json FROM (${FIT_ACTIONS.map(a=>`SELECT * FROM (SELECT action,detail_json,created_at,id FROM audit_log WHERE project_id=? AND action='${a}' ORDER BY created_at DESC LIMIT 1)`).join(' UNION ALL ')}) ORDER BY created_at DESC,id DESC LIMIT 1`;
+export async function latestReviewerFit(env,projectId){return one(env.DB,LATEST_FIT_SQL,[projectId,projectId,projectId]);}
+
 const MAX_QUEUE_DELAY = 43200;   // Cloudflare Queues delaySeconds 상한(12시간)
 
 // Hybrid executor lanes. v0.7.4 uses an aggressive fast-path: D1/state orchestration

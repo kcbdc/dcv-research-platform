@@ -5,7 +5,7 @@ import {createD1Rest} from './lib/d1-rest.mjs';
 import {acquireRunner,heartbeatRunner,releaseRunner} from './lib/actions-runtime.mjs';
 import {scheduleAll,processJobs} from '../src/lib/orchestrator.js';
 import {scheduleLab} from '../src/lib/lab.js';
-export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220}={}){
+export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220,maxRows=Infinity}={}){
  const token=await acquireRunner(env);if(!token)return {status:'runner_already_active',jobs:0};
  const started=Date.now();let completed=0,failures=0,primaryError=null,lastHeartbeat=0;
  const beat=async()=>{if(Date.now()-lastHeartbeat>=30000){await heartbeatRunner(env,token);lastHeartbeat=Date.now();}};
@@ -21,7 +21,7 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220}={}){
   completed+=first.length;failures+=first.filter(r=>!r.ok).length;
   // Worker already drives the lab independently; reserve Actions fallback before compute consumes its budget.
   if(env.AI&&env.LAB_RUN_ON_WORKER!=='true'&&(!env.DB.remaining||env.DB.remaining>=100)){const lab=await scheduleLab(env);if(lab.error)failures++;}
-  while(Date.now()-started<seconds*1000&&completed<maxJobs&&!env.RUNNER_RATE_LIMIT_DEFERRED&&(typeof env.DB.remaining==='number'?env.DB.remaining>=60:env.DB.calls<maxCalls-80)){
+  while(Date.now()-started<seconds*1000&&completed<maxJobs&&Number(env.DB.rowsRead||0)<maxRows&&!env.RUNNER_RATE_LIMIT_DEFERRED&&(typeof env.DB.remaining==='number'?env.DB.remaining>=60:env.DB.calls<maxCalls-80)){
    await beat();
    const results=await processJobs(env);if(!results.length)break;
    completed+=results.filter(r=>!r.deferred).length;failures+=results.filter(r=>!r.ok&&!r.deferred).length;if(results.some(r=>r.deferred&&r.reason!=='scope_changed')){env.RUNNER_BUDGET_DEFERRED=true;break;}
@@ -37,7 +37,7 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220}={}){
   }
   const pending=progress?.jobs.some(j=>j.status==='queued'||j.status==='running');
   return {status:failures?'completed_with_job_errors':env.RUNNER_RATE_LIMIT_DEFERRED?'rate_limit_deferred':env.RUNNER_BUDGET_DEFERRED?'budget_deferred':pending?'work_remaining':'completed',jobs:completed,failures,progress,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0),elapsed_seconds:Math.round((Date.now()-started)/1000)};
- }catch(error){if(error.code==='D1_RATE_LIMITED')return {status:'rate_limit_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};if(error.message==='runner_api_budget_exhausted')return {status:'budget_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};primaryError=error;error.stage||='processing_jobs';throw error;}finally{try{if(env.DB.withControl)await env.DB.withControl(()=>releaseRunner(env,token,completed-failures));else await releaseRunner(env,token,completed-failures);}catch(error){if(primaryError||env.RUNNER_RATE_LIMIT_DEFERRED||error.code==='D1_RATE_LIMITED')console.error(JSON.stringify({...safeDiagnostic(error),stage:'release_runner_lease'}));else{error.stage='release_runner_lease';throw error;}}}
+ }catch(error){if(error.code==='D1_DAILY_LIMIT'){console.error(JSON.stringify({...safeDiagnostic(error),stage:'processing_jobs'}));return {status:'d1_daily_limit_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};}if(error.code==='D1_RATE_LIMITED')return {status:'rate_limit_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};if(error.message==='runner_api_budget_exhausted')return {status:'budget_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};primaryError=error;error.stage||='processing_jobs';throw error;}finally{try{if(env.DB.withControl)await env.DB.withControl(()=>releaseRunner(env,token,completed-failures));else await releaseRunner(env,token,completed-failures);}catch(error){if(primaryError||env.RUNNER_RATE_LIMIT_DEFERRED||error.code==='D1_RATE_LIMITED'||error.code==='D1_DAILY_LIMIT')console.error(JSON.stringify({...safeDiagnostic(error),stage:'release_runner_lease'}));else{error.stage='release_runner_lease';throw error;}}}
 }
 // v0.10.14: runner throughput is configurable (GitHub repository Variables → workflow env).
 // Defaults raised from 240 s / 5 jobs / 220 D1 calls (≈5 compute jobs per run) to 840 s / 30 jobs / 900 calls.
@@ -45,7 +45,8 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220}={}){
 // and still exits immediately when the queue is empty.
 export function runnerLimits(e=process.env){
  const n=(v,d,lo,hi)=>{const x=Number(v);return Number.isFinite(x)&&x>0?Math.max(lo,Math.min(hi,Math.floor(x))):d;};
- return {seconds:n(e.DCV_RUNNER_SECONDS,840,60,3300),maxJobs:n(e.DCV_RUNNER_MAX_JOBS,30,1,500),maxCalls:n(e.DCV_RUNNER_MAX_CALLS,900,100,5000)};
+ // maxRows protects the D1 Free daily read allowance (5M rows/day) shared with the Worker.
+ return {seconds:n(e.DCV_RUNNER_SECONDS,840,60,3300),maxJobs:n(e.DCV_RUNNER_MAX_JOBS,30,1,500),maxCalls:n(e.DCV_RUNNER_MAX_CALLS,900,100,5000),maxRows:n(e.DCV_RUNNER_MAX_ROWS,400000,10000,5000000)};
 }
 async function main(){
  let stage='load_configuration';try{

@@ -1,4 +1,4 @@
-import { all, one } from './db.js';
+import { all, one, latestReviewerFit } from './db.js';
 import { nowIso, uid, safeJson } from './util.js';
 
 const DIMS=['Synthetic','Historical','Adversarial','BIS','ECB','Human'];
@@ -108,7 +108,7 @@ export async function refreshValidationMatrix(env,projectId,{candidateId=null,ca
     if(reviewerModelReady===null)reviewerModelReady=!!(await one(env.DB,`SELECT 1 x FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? LIMIT 1`,[projectId,cycle,rev]));
     return reviewerModelReady;
   };
-  const fit=await one(env.DB,`SELECT action,detail_json FROM audit_log WHERE project_id=? AND action IN ('reviewer.fit.fail','reviewer.fit.hold','reviewer.fit.complete') ORDER BY created_at DESC,id DESC LIMIT 1`,[projectId]);
+  const fit=await latestReviewerFit(env,projectId);
   const fitDetail=safeJson(fit?.detail_json,{});
   const humanFailed=fit?.action==='reviewer.fit.fail'&&fitDetail.cycle===cycle&&fitDetail.revision===rev;
   const ts=nowIso(),stmts=[];let pass=0,fail=0,hold=0,partial=0;

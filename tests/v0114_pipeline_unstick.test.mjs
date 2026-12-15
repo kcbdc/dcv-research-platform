@@ -229,3 +229,35 @@ test('v0.10.14 Actions runner limits are raised and configurable', async () => {
   assert.match(wf, /timeout-minutes: 20/);
   assert.match(wf, /DCV_RUNNER_SECONDS: \$\{\{ vars\.DCV_RUNNER_SECONDS \|\| '840' \}\}/);
 });
+
+test('v0.10.14 lab self-heal: old deadline, permanent attention and daily AI quota no longer stop the lab', async () => {
+  const { selfHealLabCampaigns, labDiagnosis, nextAiQuotaReset, processLabTick } = await import('../src/lib/lab.js');
+  const DB = makeDb(), env = { DB, LAB_DEADLINE_AT: '2027-01-30T14:59:59.000Z' };
+  const t = now();
+  DB.raw.prepare(`INSERT INTO projects(id,name,status,current_stage,auto_run,auto_approve,created_at,updated_at) VALUES('p','x','running','compute',1,1,?,?)`).run(t, t);
+  DB.raw.exec('PRAGMA foreign_keys=OFF');
+  const ins = (id, status, deadline, cursor, updated, err = null) => DB.raw.prepare(`INSERT INTO lab_campaigns(id,project_id,status,title,starts_at,deadline_at,next_run_at,config_json,created_at,updated_at,cursor,total_tasks,last_error,error_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,300,?,5)`)
+    .run(id, 'p_' + id, status, 't', t, deadline, '2099-01-01T00:00:00.000Z', '{}', t, updated, cursor, err);
+  ins('early', 'completed', '2026-12-10T14:59:59.000Z', 140, t);
+  ins('att', 'attention', '2027-01-30T14:59:59.000Z', 50, '2026-01-01T00:00:00.000Z', 'lab_ai_timeout:120s:writer');
+  ins('done', 'completed', '2026-12-10T14:59:59.000Z', 300, t);
+  ins('paused', 'paused', '2026-12-10T14:59:59.000Z', 10, t);
+  const r = await selfHealLabCampaigns(env);
+  assert.equal(r.deadline_synced, 1); assert.equal(r.attention_resumed, 1);
+  const st = Object.fromEntries(DB.raw.prepare(`SELECT id,status,deadline_at,error_count FROM lab_campaigns`).all().map(x => [x.id, x]));
+  assert.equal(st.early.status, 'active'); assert.equal(st.early.deadline_at, '2027-01-30T14:59:59.000Z');
+  assert.equal(st.att.status, 'active'); assert.equal(st.att.error_count, 0);
+  assert.equal(st.done.status, 'completed'); assert.equal(st.paused.status, 'paused');
+  assert.equal(nextAiQuotaReset(Date.parse('2026-12-16T20:00:00Z')), '2026-12-17T00:07:00.000Z');
+  assert.equal(labDiagnosis({ status: 'active', cursor: 5, total_tasks: 300, last_error: 'AI_DAILY_QUOTA: 4006', next_run_at: '2099-01-01T00:00:00.000Z' }).state, 'ai_quota');
+  // daily quota error schedules the next attempt at the UTC reset instead of polling every 30 min
+  DB.raw.exec(`DELETE FROM lab_campaigns`);
+  const { createLabCampaign } = await import('../src/lib/lab.js');
+  await createLabCampaign(env, 'p');
+  env.AI = { run: async () => { throw new Error('4006: you have used up your daily free allocation of 10,000 neurons'); } };
+  const out = await processLabTick(env);
+  assert.equal(out.status, 'rate_limited');
+  const c = DB.raw.prepare(`SELECT next_run_at,last_error,status FROM lab_campaigns`).get();
+  assert.match(c.last_error, /^AI_DAILY_QUOTA/); assert.equal(c.status, 'active');
+  assert.equal(c.next_run_at, nextAiQuotaReset());
+});

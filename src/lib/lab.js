@@ -78,7 +78,9 @@ async function inferLabTask(env,c,t,snapshot,inputs){
   manuscript_for_review:role.id==='writer'?undefined:inputs.documents.filter(d=>MANUSCRIPT_SECTIONS.includes(d.section)).map(d=>({section:d.section,markdown:d.markdown.slice(0,1800),signature:d.evidence_signature})),
   instructions:role.id==='writer'?`Write a complete 550–900 word ${section} section (abstract 180–250 words). Revise rather than append. Use explicit limitations. Subsequent passes must address prior reviews. Do not duplicate the section heading. Always put the full section text in the "markdown" field, even when evidence is incomplete: write only what the supplied evidence supports and state each gap as an explicit limitation inside the text. Never return empty or placeholder markdown.`:
    role.id==='leader'?'Issue an internal editorial decision and actionable blockers. From day 20 onward also draft the four submission documents, with 3–5 highlights of at most 85 characters each. Never invent ethics approval, funding or exclusive-submission declarations.':'Return at least three non-duplicative, evidence-specific discussion points suitable for the actual manuscript: a claim, the precise evidence boundary, and a concrete author action. Do not merely restate that results are missing; give substantive scholarly analysis or verified literature directions. The literature curator must distinguish verified DOI metadata from independently reviewed full texts.'};
- const model=(role.id==='collector_literature'?(env.LAB_LITERATURE_AI_MODEL||'@cf/meta/llama-3.1-8b-instruct-fast'):null)||env.LAB_AI_MODEL||'@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+ // v0.10.14: optional economy model for the 7 review roles (writer/leader keep LAB_AI_MODEL). The Workers AI free
+ // allocation (10,000 neurons/day) covers only ~10 large 70B calls, so most of the lab day was spent waiting.
+ const model=(role.id==='collector_literature'?(env.LAB_LITERATURE_AI_MODEL||'@cf/meta/llama-3.1-8b-instruct-fast'):null)||(!['writer','leader'].includes(role.id)&&env.LAB_REVIEW_AI_MODEL?env.LAB_REVIEW_AI_MODEL:null)||env.LAB_AI_MODEL||'@cf/meta/llama-3.3-70b-instruct-fp8-fast';
  inputsCompact.references=inputsCompact.references.slice(0,role.id==='collector_literature'?22:40).map(r=>({...r,abstract:r.abstract?.slice(0,role.id==='collector_literature'?180:350)}));
  const request=env.AI.run(model,{messages:[{role:'system',content:system},{role:'user',content:JSON.stringify(inputsCompact)}],max_tokens:role.id==='writer'||role.id==='leader'?4500:role.id==='collector_literature'?950:1800,temperature:.1});
  // Writer/leader generate up to 4500 tokens on a 70B model; 45s was too short (cursor 8 = writer timed out). Override with LAB_AI_TIMEOUT_MS.
@@ -126,6 +128,7 @@ export async function processLabTick(env){
  // Older builds escalated four HOLD retries to `attention`, which stopped the scheduler forever.
  const recoverAt=nowIso();
  await run(env.DB,`UPDATE lab_campaigns SET status='active',error_count=0,next_run_at=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE status='attention' AND last_error LIKE 'Blocked at research_foundation:%' AND (lease_until IS NULL OR lease_until<?)`,[recoverAt,recoverAt,recoverAt]);
+ await selfHealLabCampaigns(env);
  // At most ONE campaign/task per Cron invocation. Claim through UPDATE RETURNING.
  // An expired lease is recoverable after termination; stale attempts cannot commit.
  const now=nowIso(),token=uid('lease'),until=new Date(Date.now()+LEASE_MS).toISOString();
@@ -182,7 +185,7 @@ export async function processLabTick(env){
   return {status:'task_completed',role:task.role_id,day:task.day,seq:task.seq};
  }catch(error){
   const t=await one(env.DB,'SELECT * FROM lab_tasks WHERE campaign_id=? AND seq=?',[c.id,c.cursor]);
-  const message=String(error?.message||error).slice(0,1200);
+  let message=String(error?.message||error).slice(0,1200);
   const foundationHold=/^Blocked at research_foundation:/i.test(message);
   if(foundationHold){
    const retryAt=new Date(Date.now()+300000).toISOString();
@@ -195,7 +198,9 @@ export async function processLabTick(env){
   // Workers AI quota/capacity errors (429, 3040, daily allocation) are transient: retry in 30 min without consuming an attempt
   // and without escalating to `attention`, which previously froze the lab permanently after four 429s.
   if(/\b429\b|rate.?limit|too many requests|capacity temporarily exceeded|\b3040\b|daily free allocation|\b4006\b|quota/i.test(message)){
-   const retryAt=new Date(Date.now()+1800000).toISOString();
+   const daily=/daily free allocation|\b4006\b|neuron/i.test(message);
+   const retryAt=daily?nextAiQuotaReset():new Date(Date.now()+1800000).toISOString();
+   if(daily)message='AI_DAILY_QUOTA: '+message;
    await env.DB.batch([
     env.DB.prepare(`UPDATE lab_tasks SET status='retry',attempts=MAX(attempts-1,0),error=? WHERE campaign_id=? AND seq=? AND status='running' AND EXISTS(SELECT 1 FROM lab_campaigns WHERE id=? AND lease_token=?)`).bind(message,c.id,c.cursor,c.id,token),
     env.DB.prepare(`UPDATE lab_campaigns SET status='active',next_run_at=?,last_error=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE id=? AND lease_token=?`).bind(retryAt,message,nowIso(),c.id,token)
@@ -210,11 +215,50 @@ export async function processLabTick(env){
   bust(env,c.project_id,'lab:status');return {status:'retry_or_failed',error:message};
  }
 }
+// v0.10.14 — lab self-healing. Three states stopped the 10-role lab permanently and silently:
+//  1) the campaign kept the deadline stored when it was created; LAB_DEADLINE_AT changes never reached it,
+//     so at the old deadline it packaged itself as 'completed' with tasks still unfinished;
+//  2) five ordinary errors (AI timeout, invalid JSON, CPU-killed lease) set status='attention' forever;
+//  3) error_count was never reset when a failed task was skipped, so scattered failures accumulated.
+// None of these touch a live lease, a user pause, or a campaign whose 300 tasks are all finished.
+export async function selfHealLabCampaigns(env,now=Date.now()){
+ const ts=new Date(now).toISOString(),out={deadline_synced:0,attention_resumed:0};
+ // Only the deployed LAB_DEADLINE_AT (not the code default) and only campaigns whose own deadline has already
+ // arrived: a deadline the PI set through the UI is respected until it actually stops the lab.
+ const target=Date.parse(env.LAB_DEADLINE_AT||'');
+ if(Number.isFinite(target)&&target>now+3600000){
+  const iso=new Date(target).toISOString();
+  const r=await run(env.DB,`UPDATE lab_campaigns SET deadline_at=?,status='active',next_run_at=?,lease_token=NULL,lease_until=NULL,error_count=0,updated_at=?
+    WHERE cursor<total_tasks AND deadline_at<? AND deadline_at<=? AND status IN ('active','completed','attention') AND (lease_until IS NULL OR lease_until<?)`,[iso,ts,ts,iso,new Date(now+900000).toISOString(),ts]);
+  out.deadline_synced=Number(r?.meta?.changes||0);
+ }
+ const cool=Math.max(5,Number(env.LAB_ATTENTION_COOLDOWN_MINUTES||60))*60000;
+ const r2=await run(env.DB,`UPDATE lab_campaigns SET status='active',error_count=0,next_run_at=?,lease_token=NULL,lease_until=NULL,updated_at=?
+   WHERE status='attention' AND cursor<total_tasks AND updated_at<? AND deadline_at>? AND (lease_until IS NULL OR lease_until<?)`,[ts,ts,new Date(now-cool).toISOString(),new Date(now+900000).toISOString(),ts]);
+ out.attention_resumed=Number(r2?.meta?.changes||0);
+ if(out.attention_resumed){await run(env.DB,`UPDATE lab_tasks SET status='retry',attempts=0 WHERE status IN ('running','retry') AND EXISTS(SELECT 1 FROM lab_campaigns c WHERE c.id=lab_tasks.campaign_id AND c.cursor=lab_tasks.seq AND c.status='active' AND c.updated_at=?)`,[ts]);}
+ return out;
+}
+// Workers AI daily neuron allocation resets at 00:00 UTC; polling every 30 minutes before that only burns D1.
+export function nextAiQuotaReset(now=Date.now()){const d=new Date(now);return new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()+1,0,7,0)).toISOString();}
+// Human-readable reason the lab is not running right now (dashboard).
+export function labDiagnosis(c,now=Date.now()){
+ if(!c)return {state:'no_campaign',label:'연구실 캠페인이 없습니다.'};
+ const err=String(c.last_error||''),next=Date.parse(c.next_run_at||'');
+ if(c.status==='paused')return {state:'paused',label:'사용자가 일시 중지했습니다.'};
+ if(c.cursor>=c.total_tasks)return {state:'finished',label:`300개 작업을 모두 마쳤습니다.`};
+ if(c.status==='completed')return {state:'completed_early',label:'마감일 도달로 패키지가 생성됐습니다. LAB_DEADLINE_AT이 더 늦으면 자동 재개됩니다.'};
+ if(c.status==='attention')return {state:'attention',label:'오류가 반복되어 대기 중입니다. 쿨다운 후 자동 재개됩니다.',error:err.slice(0,200)};
+ if(/^AI_DAILY_QUOTA/.test(err)&&next>now)return {state:'ai_quota',label:'Workers AI 일일 무료 할당량을 모두 썼습니다. 09:07(KST)에 재개됩니다.',resume_at:c.next_run_at};
+ if(c.lease_until&&Date.parse(c.lease_until)>now)return {state:'running',label:'작업 실행 중'};
+ if(next>now)return {state:'scheduled',label:'다음 작업 예약됨',resume_at:c.next_run_at,error:err?err.slice(0,200):undefined};
+ return {state:'due',label:'실행 대기(다음 Cron에서 실행)'};
+}
 async function completeTaskFailure(env,c,t,token,message){
  const cursor=c.cursor+1,now=nowIso();
  await env.DB.batch([
   env.DB.prepare(`UPDATE lab_tasks SET status='failed',error=?,completed_at=? WHERE campaign_id=? AND seq=? AND EXISTS(SELECT 1 FROM lab_campaigns WHERE id=? AND lease_token=?)`).bind(message,now,c.id,t.seq,c.id,token),
-  env.DB.prepare(`UPDATE lab_campaigns SET cursor=?,failed_tasks=failed_tasks+1,next_run_at=?,last_error=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE id=? AND lease_token=?`).bind(cursor,nextTime(c,cursor,Date.now(),labCadence(env)),message,now,c.id,token)
+  env.DB.prepare(`UPDATE lab_campaigns SET cursor=?,failed_tasks=failed_tasks+1,next_run_at=?,last_error=?,error_count=0,lease_token=NULL,lease_until=NULL,updated_at=? WHERE id=? AND lease_token=?`).bind(cursor,nextTime(c,cursor,Date.now(),labCadence(env)),message,now,c.id,token)
  ]);
 }
 
@@ -246,7 +290,7 @@ export async function getLabStatus(env,projectId,seedCampaign=null){
   const latest=new Map((rs[0].results||[]).map(t=>[t.role_id,t]));
   const config=safeConfig(c);delete c.config_json;
   const pkg=rs[5].results?.[0];if(pkg){pkg.manifest=safeJson(pkg.manifest_json);delete pkg.manifest_json;}
-  return {campaign:c,roles:LAB_ROLES.map(r=>({...r,activity:latest.get(r.id)||null})),activity:rs[1].results||[],documents:rs[2].results||[],journals:rs[3].results||[],source_count:Number(rs[4].results?.[0]?.n||0),package:pkg||null,config};
+  return {diagnosis:labDiagnosis(c),campaign:c,roles:LAB_ROLES.map(r=>({...r,activity:latest.get(r.id)||null})),activity:rs[1].results||[],documents:rs[2].results||[],journals:rs[3].results||[],source_count:Number(rs[4].results?.[0]?.n||0),package:pkg||null,config};
  },30000);
 }
 

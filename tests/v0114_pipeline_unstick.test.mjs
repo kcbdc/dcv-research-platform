@@ -277,3 +277,41 @@ test('v0.10.14 reviewer-fit lookup uses the (project_id,action,created_at) index
   const e = diagnoseD1(400, { success: false, errors: [{ code: 7500, message: 'D1 DB exceeded its daily rows read limit' }] });
   assert.equal(e.code, 'D1_DAILY_LIMIT');
 });
+
+test('v0.10.14b interim G3 validates robust-complete candidates even while other confirmed ones still lack runs', async () => {
+  const env = await base();
+  await cand(env, 'done', 'confirmed_feasible'); await cand(env, 'late', 'confirmed_feasible');
+  await simRun(env, 'done', 'historical', 5, { classification: 'FEASIBLE' }); await simRun(env, 'done', 'stress', 5, { classification: 'FEASIBLE' });
+  assert.equal((await advanceInterimGates(env, 'p', 1, 5, { force: true })).interim, 'validate');
+  env.DB.raw.exec(`UPDATE jobs SET status='done' WHERE type='validate_project'`);
+  env.DB.raw.prepare(`INSERT INTO validations(id,project_id,candidate_id,validation_type,status,result_json,created_at,evidence_revision) VALUES('v1','p','late','robust','HOLD','{}',?,5)`).run(now());
+  const again = await advanceInterimGates(env, 'p', 1, 5, { force: true });
+  assert.equal(again.interim, null); assert.equal(again.waiting, 'interim_validate_cooldown');
+});
+
+test('v0.10.14b /thesis is served from a background snapshot; matrix rebuild moves to a job on the Worker', async () => {
+  const { serveThesis, buildThesisSnapshot } = await import('../src/lib/thesis_snapshot.js');
+  const env = await base();
+  await cand(env, 'm1', 'confirmed_feasible');
+  const first = await serveThesis(env, 'p');
+  assert.equal(first.building, true);
+  assert.equal(env.DB.raw.prepare(`SELECT COUNT(*) n FROM jobs WHERE type='build_thesis_snapshot'`).get().n, 1);
+  await buildThesisSnapshot(env, 'p');
+  const second = await serveThesis(env, 'p');
+  const parsed = JSON.parse(second.text);
+  assert.equal(parsed.snapshot.stale, false); assert.ok(parsed.snapshot.built_at);
+  // evidence moves -> stale snapshot still served immediately, rebuild queued
+  env.DB.raw.exec(`UPDATE projects SET evidence_revision=6`);
+  env.DB.raw.exec(`DELETE FROM jobs`);
+  const third = await serveThesis(env, 'p');
+  assert.equal(JSON.parse(third.text).snapshot.stale, true);
+  assert.equal(env.DB.raw.prepare(`SELECT COUNT(*) n FROM jobs WHERE type='build_thesis_snapshot'`).get().n, 1);
+  // Worker matrix GET: no inline rebuild, background job instead
+  const wenv = { ...env, COMPUTE_EXECUTOR: 'hybrid' };
+  const vm = await getValidationMatrix(wenv, 'p');
+  assert.ok(vm.refresh_pending >= 1);
+  assert.equal(env.DB.raw.prepare(`SELECT COUNT(*) n FROM candidate_validation_matrix`).get().n, 0);
+  assert.equal(env.DB.raw.prepare(`SELECT COUNT(*) n FROM jobs WHERE type='refresh_validation_matrix'`).get().n, 1);
+  const out = await processJobs({ ...env, COMPUTE_EXECUTOR: 'github-actions', EXTERNAL_RUNTIME: 'github-actions' });
+  assert.ok(out.length >= 1);
+});

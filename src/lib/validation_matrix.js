@@ -1,4 +1,4 @@
-import { all, one, latestReviewerFit } from './db.js';
+import { all, one, latestReviewerFit, enqueueOnce } from './db.js';
 import { nowIso, uid, safeJson } from './util.js';
 
 const DIMS=['Synthetic','Historical','Adversarial','BIS','ECB','Human'];
@@ -78,6 +78,20 @@ function overall(row){
   return 'NA';
 }
 function latestByCandidate(rows){const m=new Map();for(const r of rows)if(!m.has(`${r.candidate_id}|${r.phase}`))m.set(`${r.candidate_id}|${r.phase}`,r);return m;}
+// Candidates whose cached matrix row is missing, older than their newest run/human verdict, or built by
+// older rules. Pure SQL plus the small detail_json of cached rows; no result_json is read here.
+export async function staleMatrixCandidates(env,projectId,{cycle=null,rev=null,rows=null}={}){
+  if(cycle==null||rev==null){const p=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]);cycle=Number(p?.research_cycle||1);rev=Number(p?.evidence_revision||0);}
+  if(!rows)rows=await matrixRows(env,projectId,cycle,rev);
+  const legacyRuleIds=rows.filter(r=>Number(safeJson(r.detail_json,{}).rules_version||0)!==MATRIX_RULES_VERSION).map(r=>r.candidate_id);
+  const staleRows=await all(env.DB,`SELECT c.id FROM design_candidates c
+    LEFT JOIN candidate_validation_matrix m ON m.project_id=c.project_id AND m.candidate_id=c.id AND m.research_cycle=? AND m.evidence_revision=?
+    WHERE c.project_id=? AND c.research_cycle=? AND (m.candidate_id IS NULL
+      OR EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') AND r.created_at>m.updated_at)
+      OR EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') AND v.created_at>m.updated_at))
+    LIMIT 500`,[cycle,rev,projectId,cycle,rev,rev]);
+  return [...new Set([...staleRows.map(r=>r.id),...legacyRuleIds])];
+}
 export async function refreshValidationMatrix(env,projectId,{candidateId=null,candidateIds=null}={}){
   const scoped=candidateId?[candidateId]:Array.isArray(candidateIds)?[...new Set(candidateIds.map(String))]:null;
   const scopeJson=scoped?JSON.stringify(scoped):null;
@@ -155,21 +169,18 @@ export async function getValidationMatrix(env,projectId){
   // the OLDEST cached row (per-candidate refreshes never advance that minimum), so practically every GET
   // rebuilt all 192 rows, and a "legacy NA" probe loaded every stress result_json into the Worker. Both blew
   // the CPU limit (intermittent 503). Now at most MATRIX_INLINE_REFRESH candidates are rebuilt per request.
-  const legacyRuleIds=rows.filter(r=>Number(safeJson(r.detail_json,{}).rules_version||0)!==MATRIX_RULES_VERSION).map(r=>r.candidate_id);
-  const staleRows=await all(env.DB,`SELECT c.id FROM design_candidates c
-    LEFT JOIN candidate_validation_matrix m ON m.project_id=c.project_id AND m.candidate_id=c.id AND m.research_cycle=? AND m.evidence_revision=?
-    WHERE c.project_id=? AND c.research_cycle=? AND (m.candidate_id IS NULL
-      OR EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') AND r.created_at>m.updated_at)
-      OR EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') AND v.created_at>m.updated_at))
-    LIMIT 500`,[currentCycle,currentRev,projectId,currentCycle,currentRev,currentRev]);
-  const staleIds=[...new Set([...staleRows.map(r=>r.id),...legacyRuleIds])];
-  const inlineLimit=Math.max(1,Number(env.MATRIX_INLINE_REFRESH||40));
-  let pendingRefresh=0;
-  if(staleIds.length){
+  const staleIds=await staleMatrixCandidates(env,projectId,{cycle:currentCycle,rev:currentRev,rows});
+  // On the production Worker (hybrid/github-actions executor) rebuilding even a few rows can exceed the CPU
+  // limit, so the default there is 0: cached rows are served and a background job rebuilds the rest.
+  const onWorker=['hybrid','github-actions'].includes(String(env.COMPUTE_EXECUTOR||''))&&env.EXTERNAL_RUNTIME!=='github-actions';
+  const inlineLimit=Math.max(0,Number(env.MATRIX_INLINE_REFRESH??(onWorker?0:40)));
+  let pendingRefresh=staleIds.length;
+  if(staleIds.length&&inlineLimit>0){
     const batch=staleIds.slice(0,inlineLimit);pendingRefresh=staleIds.length-batch.length;
     await refreshValidationMatrix(env,projectId,{candidateIds:batch});
     rows=await matrixRows(env,projectId,currentCycle,currentRev);
   }
+  if(pendingRefresh>0){try{await enqueueOnce(env,projectId,'refresh_validation_matrix',{},86);}catch(_){}}
   // A new revision can contain placeholder NA rows. Treat them as not yet validated,
   // retaining the last informative snapshot instead of rendering a wiped figure.
   const noObservedGates = rs => !rs.some(r=>DIMS.some(k=>['PASS','FAIL','HOLD'].includes(r[k.toLowerCase()+'_status'])));

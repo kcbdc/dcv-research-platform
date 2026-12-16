@@ -15,6 +15,7 @@ import { aiJson } from './lib/ai.js';
 import { empiricalReadiness, ensureEmpiricalProfile, importEmpiricalEpisodes, refitEmpiricalCalibration, loadEmpiricalCalibration, seedBundledEmpiricalPanel } from './lib/empirical.js';
 import { scientificSignoff } from './lib/approve.js';
 import { latestProtocol } from './lib/rigor.js';
+import { serveThesis } from './lib/thesis_snapshot.js';
 import { registerEvidence, approvalGates, assertNotHumanFrozen, setHumanFreeze, isHumanFrozen, deferHumanEvidence, flushDeferredHumanEvidence } from './lib/evidence.js';
 import { humanPoolStatus, setHumanPool } from './lib/human_pool.js';
 import { SOURCE_PRESETS } from './lib/source_presets.js';
@@ -400,7 +401,12 @@ async function api(request,env,ctx=null){
       return r?json({...r,stale,live_human:liveHuman,live_pool:livePool,live_official:liveOfficial,current_cycle:Number(p?.research_cycle||1),current_revision:Number(p?.evidence_revision||0),content_markdown:liveNotice+(!stale?patchLiveMatrixTable(md,matrixLive):md),data:safeJson(r.data_json,{})}):json({error:'report_not_ready'},404);
     }
     if(parts[3]==='report' && method==='POST'){ if(['github-actions','hybrid'].includes(env.COMPUTE_EXECUTOR)){await enqueueOnce(env,projectId,'generate_report',{},95);return json({status:'queued',transport:'github-actions'},202);} return json(await generateReport(env,projectId)); }
-    if(parts[3]==='thesis' && method==='GET'){ try{ return json(await buildThesisData(env,projectId)); }catch(e){ return json({error:String(e.message||e)},e.message==='project_not_found'?404:500); } }
+    if(parts[3]==='thesis' && method==='GET'){ try{
+      const out=await serveThesis(env,projectId,{force:url.searchParams.get('rebuild')==='1'});
+      if(out.inline)return json(out.inline);
+      if(out.building)return json({building:true,queued:out.queued,message:'thesis_snapshot_building'},202);
+      return new Response(out.text,{status:200,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-thesis-snapshot':out.meta.stale?'stale':'fresh','x-thesis-built-at':out.meta.built_at}});
+    }catch(e){ return json({error:String(e.message||e)},e.message==='project_not_found'?404:500); } }
     if(parts[3]==='export' && parts[4] && method==='GET'){
       const name=parts[4].replace(/\.csv$/,'');
       if(!EXPORT_NAMES.includes(name)) return json({error:'unknown_export',available:EXPORT_NAMES},404);

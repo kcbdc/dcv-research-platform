@@ -14,6 +14,8 @@ import { compareStudy } from './crosscase.js';
 import { refitEmpiricalCalibration, seedBundledEmpiricalPanel } from './empirical.js';
 import { approvalGates, registerEvidence, isHumanFrozen, flushDeferredHumanEvidence } from './evidence.js';
 import {syncReplicationStatus} from './replication.js';
+import { buildThesisSnapshot } from './thesis_snapshot.js';
+import { refreshValidationMatrix, staleMatrixCandidates } from './validation_matrix.js';
 
 // phase 컬럼(마이그레이션 0007)과 (project_id,type,status,phase) 인덱스로 존재 여부만 확인한다.
 // 이전: 해당 프로젝트의 queued/running 행을 전부 읽어 JS 에서 payload_json 을 파싱.
@@ -62,8 +64,8 @@ export async function recoverStrandedCandidates(env,projectId,cycle,{limit=60,fo
 // v0.10.14 — rolling (interim) evidence gates.
 // G3 Robust Validation is a per-candidate rule (confirmation+historical+stress all FEASIBLE). It used to
 // run only after the WHOLE candidate pool finished exploring, so a few slow/stranded candidates froze
-// G3..G5 for every already-confirmed candidate. Once every Synthetic-confirmed candidate has current-
-// revision historical+stress runs, validation/human-fit/recompute proceed for that subset. Approval stays
+// G3..G5 for every already-confirmed candidate. Now validation/human-fit/recompute proceed for the
+// confirmed candidates whose current-revision historical+stress runs exist. Approval stays
 // gated on the full pool (approveProject refuses while candidates are still active), so the regret
 // ranking used for the final selection is never taken from an incomplete pool.
 export async function advanceInterimGates(env,projectId,cycle,rev,{force=false}={}){
@@ -71,10 +73,10 @@ export async function advanceInterimGates(env,projectId,cycle,rev,{force=false}=
   const g=await one(env.DB,`SELECT
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible') has_confirmed,
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
-      AND (NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='historical' AND r.evidence_revision=?)
-        OR NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=?))) robust_missing,
-    EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
-      AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type='robust' AND v.evidence_revision=?)) validation_missing,
+      AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='historical' AND r.evidence_revision=?)
+      AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=?)
+      AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type='robust' AND v.evidence_revision=?)) ready_unvalidated,
+    EXISTS(SELECT 1 FROM validations v WHERE v.project_id=? AND v.evidence_revision=? AND v.validation_type='robust' AND v.created_at>?) recent_validation,
     EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=? AND j.status IN ('queued','running') AND j.type IN ('validate_project','fit_reviewer','recompute_project','finalize_recompute')) gate_job,
     EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=? AND j.status IN ('queued','running') AND j.type='compute_candidate' AND j.phase='recompute') recompute_job,
     EXISTS(SELECT 1 FROM reviewer_models m WHERE m.project_id=? AND m.research_cycle=? AND m.evidence_revision=?) reviewer_ready,
@@ -83,9 +85,13 @@ export async function advanceInterimGates(env,projectId,cycle,rev,{force=false}=
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
       AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='recompute' AND r.evidence_revision=?)
       AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type IN ('human_recompute','human_screen') AND v.evidence_revision=?)) finalize_missing`,
-    [projectId,cycle,projectId,cycle,rev,rev,projectId,cycle,rev,projectId,projectId,projectId,cycle,rev,projectId,cycle,rev,projectId,cycle,rev,rev]);
-  if(!g||!Number(g.has_confirmed)||Number(g.robust_missing)||Number(g.gate_job))return {interim:null};
-  if(Number(g.validation_missing)){await enqueueOnce(env,projectId,'validate_project',{interim:true},55);return {interim:'validate'};}
+    [projectId,cycle,projectId,cycle,rev,rev,rev,projectId,rev,new Date(Date.now()-Math.max(0,Number(env.INTERIM_VALIDATE_MINUTES??60))*60000).toISOString(),projectId,projectId,projectId,cycle,rev,projectId,cycle,rev,projectId,cycle,rev,rev]);
+  // v0.10.14b: do not wait until EVERY confirmed candidate has robust runs — new confirmations keep arriving
+  // (100 -> 109), so that condition was a moving target and G3 never ran. Validate whichever confirmed
+  // candidates are robust-complete, at most once per INTERIM_VALIDATE_MINUTES (validateProject writes one
+  // row per candidate). Incomplete candidates are recorded as HOLD 'incomplete' and picked up next time.
+  if(!g||!Number(g.has_confirmed)||Number(g.gate_job))return {interim:null};
+  if(Number(g.ready_unvalidated)){if(Number(g.recent_validation))return {interim:null,waiting:'interim_validate_cooldown'};await enqueueOnce(env,projectId,'validate_project',{interim:true},55);return {interim:'validate'};}
   if(!Number(g.reviewer_ready))return {interim:null};   // fit_reviewer is driven by validateProject / new human evidence
   if(Number(g.recompute_job))return {interim:null};
   if(Number(g.recompute_missing)){await enqueueOnce(env,projectId,'recompute_project',{interim:true},65);return {interim:'recompute'};}
@@ -361,6 +367,14 @@ async function execute(env,job){
     case 'finalize_recompute': { const r=await finalizeRecompute(env,id); await enqueueOnce(env,id,'advance_project',{},98,0); return r; }
     case 'approve_project': return approveProject(env,id);
     case 'generate_report': return generateReport(env,id);
+    case 'build_thesis_snapshot': return buildThesisSnapshot(env,id);
+    case 'refresh_validation_matrix': {
+      const ids=await staleMatrixCandidates(env,id);
+      const batch=ids.slice(0,Math.max(1,Number(env.MATRIX_JOB_BATCH||60)));
+      const r=batch.length?await refreshValidationMatrix(env,id,{candidateIds:batch}):{rows:0};
+      if(ids.length>batch.length)await enqueue(env,id,'refresh_validation_matrix',{},86);
+      return {...r,remaining:Math.max(0,ids.length-batch.length)};
+    }
     case 'compare_study': return compareStudy(env,payload.study_id);
     default: throw new Error(`unknown_job:${job.type}`);
   }

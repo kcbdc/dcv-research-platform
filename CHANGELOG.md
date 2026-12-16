@@ -1,3 +1,8 @@
+## v0.10.15 — Interim G3 no longer waits for every confirmed candidate; /thesis snapshot; background matrix refresh
+- Interim validation runs for robust-complete confirmed candidates (at most every INTERIM_VALIDATE_MINUTES).
+- GET /thesis serves a stored snapshot built by build_thesis_snapshot (migration 0041) instead of rebuilding ~830 KB per request.
+- Validation Matrix GET no longer rebuilds on the production Worker; refresh_validation_matrix job does it in batches.
+
 ## v0.10.14 — Pipeline unstick & BIS power
 - Recover stranded provisionally_feasible/unresolved candidates (lost confirmation/refinement jobs froze G3–G6).
 - Interim G3–G5 for the confirmed subset; final approval still waits for the full candidate pool.

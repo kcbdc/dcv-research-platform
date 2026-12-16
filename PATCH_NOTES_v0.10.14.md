@@ -43,6 +43,13 @@
 - 수정: D1 오류의 엔진 메시지(SQLite/한도 문구만, 인증 오류는 제외, 토큰 형태는 마스킹)를 진단에 `d1_message`로 남긴다. 한도 초과는 `D1_DAILY_LIMIT`으로 분류해 작업 실패가 아니라 보류로 처리한다(시도 횟수를 쓰지 않음).
 - 수정: runner 1회 실행의 D1 읽기 상한은 `DCV_RUNNER_MAX_ROWS`(기본 40만 행)이다.
 
+## 2-3. v0.10.15 후속 (재실행 관찰 반영)
+- **G3가 계속 WAIT였던 이유**: 중간 G3는 "확정 후보 **전원**의 historical+stress가 갖춰질 때"만 실행되도록 되어 있었다. 그런데 확정 후보가 계속 늘어났다(100 → 109). 새로 확정된 후보에게는 아직 강건성 실행이 없으므로 조건이 끝내 충족되지 않았다. 이제 강건성 실행이 갖춰진 확정 후보부터 검증하고, `INTERIM_VALIDATE_MINUTES`(기본 60분)마다 새로 갖춰진 후보를 추가한다.
+- **Matrix 503 / 그림 미리보기 실패 / '프로젝트 조회 실패: 503' 공지**: 플랫폼 코드는 503을 직접 반환하지 않는다. 따라서 Cloudflare가 Worker 자원 한도 초과(CPU)로 돌려준 503으로 본다. 가장 무거운 GET은 `/thesis`다. 요청마다 약 830KB 집계를 수천 행 읽고 result_json을 전부 파싱해 새로 만든다. Matrix도 GET 안에서 재계산한다.
+  - `/thesis`: 백그라운드 작업(`build_thesis_snapshot`, Actions)이 만든 스냅샷(마이그레이션 0041)을 파싱하지 않고 그대로 내보낸다. 증거가 바뀌면 오래된 스냅샷을 즉시 보여 주고 재생성을 예약한다(리비전 변경 시 즉시, 그 외에는 30분 간격). 첫 생성 전에는 202와 "생성 중" 안내를 반환한다. 필요하면 `THESIS_INLINE=true`로 이전 방식을 쓸 수 있다.
+  - Matrix: 운영 Worker에서는 GET 중 재계산을 하지 않는다(`refresh_pending` 표시). `refresh_validation_matrix` 작업이 60개씩 갱신한다.
+- 캐시 키를 0.10.15로 올렸다(이전 thesis.js가 브라우저에 남지 않도록).
+
 ## 3. 배포
 1. 마이그레이션: `npm run db:migrate:remote` (0039 추가 전용, 데이터 삭제 없음). Actions 워크플로도 자동 적용한다.
 2. `npm run deploy` (predeploy가 lab 코드 번들을 재생성한다).
@@ -56,6 +63,6 @@
 - **e나라도움 522**: Cloudflare → apis.data.go.kr 연결 시간 초과(외부)이다. 기존 이어받기(partial:resume_next_page)를 유지한다. Case B 맥락 데이터이며 후보 검증 판정에는 쓰이지 않는다.
 
 ## 5. 테스트
-- 전체 386/386 통과(기존 372 + 신규 14, `tests/v0114_pipeline_unstick.test.mjs`).
+- 전체 388/388 통과(기존 372 + 신규 16, `tests/v0114_pipeline_unstick.test.mjs`).
 - 신규 end-to-end 테스트는 원본 코드에서 실패한다(후보 12개 영구 정지). 패치 후에는 G3 PASS까지 진행한다.
 - 운영 D1에서의 동작, Actions 처리량, 외부 API는 로컬에서 검증하지 않았다.

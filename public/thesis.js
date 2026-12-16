@@ -35,7 +35,10 @@ window.addEventListener('dcv:project-loaded',ev=>{
 async function loadThesis(force = false) {
   const id = needProject(); if (!id) throw new Error('no_project');
   if (!force && cache.id === id && cache.thesis && Date.now() - cache.at < THESIS_TTL_MS) return cache;
-  const t = await (await authFetch(`/api/projects/${id}/thesis`)).json();
+  const res = await authFetch(`/api/projects/${id}/thesis`);
+  const t = await res.json();
+  // v0.10.14: the aggregate is built in the background (Actions). 202 = first snapshot not ready yet.
+  if (res.status === 202 || t?.building) { const e = new Error('논문 데이터 스냅샷을 생성하고 있습니다(백그라운드 작업). 몇 분 뒤 다시 열어 주세요.'); e.status = 202; throw e; }
   Object.assign(cache, { id, thesis: t, figs: buildFigures(t), at: Date.now() }); return cache;
 }
 async function loadReportMd() { try { const r = await (await authFetch(`/api/projects/${D.current()}/report`)).json(); return r.content_markdown || null; } catch (e) { if (e.status === 404) return null; throw e; } }

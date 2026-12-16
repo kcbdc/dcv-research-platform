@@ -24,8 +24,13 @@ async function run(env,sql,binds=[]){ return env.DB.prepare(sql).bind(...binds).
 
 export async function githubRunnerStatus(env){
   const c=cfg(env), now=nowIso();
-  const heavy=await first(env,`SELECT COUNT(*) n,MIN(created_at) oldest FROM jobs WHERE status='queued' AND run_after<=? AND type NOT IN (${HEAVY_EXCLUSION_SQL})`,[now]);
   const runner=await first(env,`SELECT lease_until,last_completed_at,jobs_completed FROM external_runner_leases WHERE id=?`,[RUNNER_LEASE_ID]);
+  // v0.10.16: while the Actions runner holds its lease the exact backlog size is not needed every minute;
+  // a 1-row probe replaces COUNT(*) over every queued heavy job.
+  const active=!!(runner?.lease_until&&runner.lease_until>now);
+  const heavy=active
+    ? await first(env,`SELECT 1 n,NULL oldest FROM jobs WHERE status='queued' AND run_after<=? AND type NOT IN (${HEAVY_EXCLUSION_SQL}) LIMIT 1`,[now])
+    : await first(env,`SELECT COUNT(*) n,MIN(created_at) oldest FROM jobs WHERE status='queued' AND run_after<=? AND type NOT IN (${HEAVY_EXCLUSION_SQL})`,[now]);
   const dispatch=await first(env,`SELECT lease_until,updated_at FROM external_runner_leases WHERE id=?`,[DISPATCH_LEASE_ID]);
   return {
     configured:!!(c.token&&c.owner&&c.repo&&c.workflow&&c.ref),

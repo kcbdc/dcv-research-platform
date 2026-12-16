@@ -36,6 +36,18 @@ function sweepDue(env,projectId,name,ms){
   const k=projectId+'|'+name,now=Date.now(),last=m.get(k)||0;if(now-last<ms)return false;m.set(k,now);return true;
 }
 const SWEEP_MS=env=>Math.max(0,Number(env?.RECOVERY_SWEEP_SECONDS??300))*1000;
+// Durable variant (migration 0042). Falls back to the in-memory throttle when the table is missing.
+export async function sweepDueDurable(env,projectId,name,ms){
+  if(!(ms>0))return true;
+  if(!sweepDue(env,projectId,name,ms))return false;          // same isolate: no D1 call at all
+  const now=new Date(),cut=new Date(now.getTime()-ms).toISOString(),ts=now.toISOString();
+  try{
+    const u=await run(env.DB,`UPDATE maintenance_sweeps SET last_at=? WHERE project_id=? AND name=? AND last_at<?`,[ts,projectId,name,cut]);
+    if(Number(u?.meta?.changes||0))return true;
+    const i=await run(env.DB,`INSERT OR IGNORE INTO maintenance_sweeps(project_id,name,last_at) VALUES(?,?,?)`,[projectId,name,ts]);
+    return Number(i?.meta?.changes||0)>0;
+  }catch(_){return true;}
+}
 
 // v0.10.14 — stranded-candidate recovery.
 // A candidate leaves 'pending' after exploration and becomes 'provisionally_feasible' or 'unresolved'.
@@ -46,17 +58,22 @@ const SWEEP_MS=env=>Math.max(0,Number(env?.RECOVERY_SWEEP_SECONDS??300))*1000;
 // SAVED step (computeCandidate reuses the stored run by simulationUnitId, so no recomputation and no new
 // evidence), which re-applies the transition rule and re-enqueues the lost next step.
 export async function recoverStrandedCandidates(env,projectId,cycle,{limit=60,force=false}={}){
-  if(!force&&!sweepDue(env,projectId,'stranded',SWEEP_MS(env)))return {queued:0,throttled:true};
-  const rows=await all(env.DB,`SELECT c.id,
-      (SELECT r.phase FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase IN ('exploration','refinement','confirmation') ORDER BY r.created_at DESC LIMIT 1) last_phase,
-      (SELECT CAST(COALESCE(json_extract(r.result_json,'$.cycle'),0) AS INTEGER) FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase IN ('exploration','refinement','confirmation') ORDER BY r.created_at DESC LIMIT 1) last_cycle
-    FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status IN ('provisionally_feasible','unresolved')
-      AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=c.project_id AND j.type='compute_candidate' AND j.status IN ('queued','running') AND json_extract(j.payload_json,'$.candidate_id')=c.id)
-      AND (SELECT COUNT(*) FROM jobs f WHERE f.project_id=c.project_id AND f.type='compute_candidate' AND json_extract(f.payload_json,'$.candidate_id')=c.id AND f.status='failed'
-        AND COALESCE(f.last_error,'') NOT LIKE '%D1_RATE_LIMITED%' AND COALESCE(f.last_error,'') NOT LIKE '%429%' AND COALESCE(f.last_error,'') NOT LIKE '%rate_limit%'
-        AND COALESCE(f.last_error,'') NOT LIKE '%stale_lock_recovered%' AND COALESCE(f.last_error,'') NOT LIKE '%superseded%' AND COALESCE(f.last_error,'') NOT LIKE '%compute_scope_changed_during_run%')<3
-    ORDER BY c.boundary_score DESC LIMIT ?`,[projectId,cycle,Math.max(1,Number(limit)||60)]);
-  const payloads=rows.map(r=>({candidate_id:r.id,phase:r.last_phase||'exploration',cycle:r.last_phase?Number(r.last_cycle||0):0,recovery:'stranded_active_v1'}));
+  if(!force&&!(await sweepDueDurable(env,projectId,'stranded',SWEEP_MS(env))))return {queued:0,throttled:true};
+  // v0.10.16: three small indexed reads instead of one correlated query that, for every active candidate,
+  // scanned the project's whole jobs table through json_extract (≈250k rows per sweep, every minute).
+  const active=await all(env.DB,`SELECT id,boundary_score FROM design_candidates WHERE project_id=? AND research_cycle=? AND status IN ('provisionally_feasible','unresolved')`,[projectId,cycle]);
+  if(!active.length)return {queued:0};
+  const inflight=new Set((await all(env.DB,`SELECT json_extract(payload_json,'$.candidate_id') cid FROM jobs INDEXED BY idx_jobs_project_type_status WHERE project_id=? AND type='compute_candidate' AND status IN ('queued','running')`,[projectId])).map(r=>String(r.cid)));
+  const failed=new Map((await all(env.DB,`SELECT json_extract(payload_json,'$.candidate_id') cid,COUNT(*) n FROM jobs INDEXED BY idx_jobs_project_type_status WHERE project_id=? AND type='compute_candidate' AND status='failed'
+      AND COALESCE(last_error,'') NOT LIKE '%D1_RATE_LIMITED%' AND COALESCE(last_error,'') NOT LIKE '%D1_DAILY_LIMIT%' AND COALESCE(last_error,'') NOT LIKE '%D1_REQUEST_FAILED%' AND COALESCE(last_error,'') NOT LIKE '%429%' AND COALESCE(last_error,'') NOT LIKE '%rate_limit%'
+      AND COALESCE(last_error,'') NOT LIKE '%stale_lock_recovered%' AND COALESCE(last_error,'') NOT LIKE '%superseded%' AND COALESCE(last_error,'') NOT LIKE '%compute_scope_changed_during_run%' GROUP BY cid`,[projectId])).map(r=>[String(r.cid),Number(r.n||0)]));
+  const stranded=active.filter(c=>!inflight.has(String(c.id))&&(failed.get(String(c.id))||0)<3).sort((a,b)=>Number(b.boundary_score||0)-Number(a.boundary_score||0)).slice(0,Math.max(1,Number(limit)||60));
+  if(!stranded.length)return {queued:0};
+  const last=await all(env.DB,`SELECT j.value id,
+      (SELECT r.phase FROM simulation_runs r WHERE r.candidate_id=j.value AND r.phase IN ('exploration','refinement','confirmation') ORDER BY r.created_at DESC LIMIT 1) last_phase,
+      (SELECT CAST(COALESCE(json_extract(r.result_json,'$.cycle'),0) AS INTEGER) FROM simulation_runs r WHERE r.candidate_id=j.value AND r.phase IN ('exploration','refinement','confirmation') ORDER BY r.created_at DESC LIMIT 1) last_cycle
+    FROM json_each(?) j`,[JSON.stringify(stranded.map(c=>c.id))]);
+  const payloads=last.map(r=>({candidate_id:r.id,phase:r.last_phase||'exploration',cycle:r.last_phase?Number(r.last_cycle||0):0,recovery:'stranded_active_v1'}));
   if(payloads.length){await enqueueMany(env,projectId,'compute_candidate',payloads,38);await audit(env,projectId,'agent','compute.stranded_recovered','project',projectId,{cycle,queued:payloads.length,phases:payloads.reduce((m,x)=>(m[x.phase]=(m[x.phase]||0)+1,m),{})});}
   return {queued:payloads.length};
 }
@@ -69,7 +86,7 @@ export async function recoverStrandedCandidates(env,projectId,cycle,{limit=60,fo
 // gated on the full pool (approveProject refuses while candidates are still active), so the regret
 // ranking used for the final selection is never taken from an incomplete pool.
 export async function advanceInterimGates(env,projectId,cycle,rev,{force=false}={}){
-  if(!force&&!sweepDue(env,projectId,'interim',SWEEP_MS(env)))return {interim:null,throttled:true};
+  if(!force&&!(await sweepDueDurable(env,projectId,'interim',SWEEP_MS(env))))return {interim:null,throttled:true};
   const g=await one(env.DB,`SELECT
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible') has_confirmed,
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
@@ -180,7 +197,9 @@ export async function advanceProject(env,projectId){
     // enqueueRobustValidation is idempotent for queued/running phase jobs and
     // scoped to the current evidence revision.
     let robustQueued=0;
-    if(busy.type==='compute_candidate' && !['historical','stress','recompute'].includes(ph)){
+    // v0.10.16: event-driven advances follow every compute job; the robust probe (~1k D1 rows) runs at most
+    // every ROBUST_SWEEP_SECONDS (120) from these branches.
+    if(busy.type==='compute_candidate' && !['historical','stress','recompute'].includes(ph) && await sweepDueDurable(env,projectId,'robust_enqueue',Math.max(0,Number(env.ROBUST_SWEEP_SECONDS??120))*1000)){
       robustQueued=Number((await enqueueRobustValidation(env,projectId))?.queued||0);
     }
     // Exploration/confirmation in flight must not freeze the gates of already-confirmed candidates.
@@ -232,10 +251,10 @@ export async function advanceProject(env,projectId){
     // Run robust gates for any already-confirmed candidates while the remaining
     // pool is still exploring. This recovers candidates confirmed by older
     // deployments which did not schedule Historical/Stress at confirmation.
-    const robustQueued=Number((await enqueueRobustValidation(env,projectId))?.queued||0);
+    const robustQueued=(await sweepDueDurable(env,projectId,'robust_enqueue',Math.max(0,Number(env.ROBUST_SWEEP_SECONDS??120))*1000))?Number((await enqueueRobustValidation(env,projectId))?.queued||0):0;
     const stranded=Number((await recoverStrandedCandidates(env,projectId,cycle))?.queued||0);
     const interim=(await advanceInterimGates(env,projectId,cycle,rev)).interim;
-    const externalQueued=sweepDue(env,projectId,'external',SWEEP_MS(env))?Number((await enqueueExternalValidation(env,projectId).catch(()=>null))?.queued||0):0;
+    const externalQueued=(await sweepDueDurable(env,projectId,'external',SWEEP_MS(env)))?Number((await enqueueExternalValidation(env,projectId).catch(()=>null))?.queued||0):0;
     // 재예약할 후보가 없는데 캐시가 pending 을 보고하면 캐시 드리프트일 수 있다. 권위 테이블과 다를 때만 재계산한다.
     let statsRepaired=false;
     if(!queued&&cachedPending>0){
@@ -279,7 +298,7 @@ export async function advanceProject(env,projectId){
     }
   }
   // Powered BIS/ECB evidence is additive (matrix/funnel only) and never blocks the gates below.
-  if(sweepDue(env,projectId,'external',SWEEP_MS(env))){try{await enqueueExternalValidation(env,projectId);}catch(_){}}
+  if(await sweepDueDurable(env,projectId,'external',SWEEP_MS(env))){try{await enqueueExternalValidation(env,projectId);}catch(_){}}
 
   const valAgg=await all(env.DB,`SELECT v.validation_type t,v.status s,COUNT(*) c,COUNT(DISTINCT v.candidate_id) d FROM validations v LEFT JOIN design_candidates dc ON dc.id=v.candidate_id WHERE v.project_id=? AND dc.research_cycle=? AND v.validation_type IN ('robust','human_recompute','human_screen') AND v.evidence_revision=? GROUP BY v.validation_type,v.status`,[projectId,cycle,rev]);
   const robustRows=valAgg.filter(v=>v.t==='robust').reduce((a,v)=>a+Number(v.c||0),0);
@@ -458,7 +477,11 @@ export async function scheduleAll(env,{process=true}={}){
         AND EXISTS(SELECT 1 FROM data_sources d WHERE d.project_id=p.id AND d.enabled=1 AND COALESCE(d.next_fetch_at,'1970-01-01T00:00:00.000Z')<=?)))
     ORDER BY p.updated_at,p.id LIMIT 4`,[dueNow,dueNow]);
   for(const p of ps){
-    await enqueueOnce(env,p.id,'advance_project',{},p.pending_compute?90:99);
+    // v0.10.16: the periodic (Cron) advance used to run EVERY minute for any project not 'complete' — about
+    // 3k D1 rows each, ~4M rows/day on its own. Event-driven advances (enqueued after every job) are unchanged;
+    // the Cron safety-net advance now runs at most every ADVANCE_TICK_MINUTES (default 10).
+    const advanceDue=await sweepDueDurable(env,p.id,'advance_tick',Math.max(1,Number(env.ADVANCE_TICK_MINUTES??10))*60000);
+    if(advanceDue)await enqueueOnce(env,p.id,'advance_project',{},p.pending_compute?90:99);
     if(p.due&&!p.collecting)await enqueueOnce(env,p.id,'collect_project',{refresh:true},25);
   }
   // Progress reports are available before human/sign-off gates pass; coalesce pending work.

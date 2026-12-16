@@ -520,7 +520,7 @@ export async function enqueueRobustValidation(env,projectId){
   // Indexed candidate/phase checks avoid loading all historic results over D1 REST.
   // Confirmation can enqueue gates before all candidates finish. Never queue the
   // same in-flight phase again when advanceProject later performs its batch sweep.
-  const inFlight=await all(env.DB,`SELECT json_extract(payload_json,'$.candidate_id') candidate_id,phase FROM jobs
+  const inFlight=await all(env.DB,`SELECT json_extract(payload_json,'$.candidate_id') candidate_id,phase FROM jobs INDEXED BY idx_jobs_project_type_status
     WHERE project_id=? AND type='compute_candidate' AND phase IN ('historical','stress')
       AND status IN ('queued','running') AND CAST(json_extract(payload_json,'$.evidence_revision') AS INTEGER)=?`,[projectId,rev]);
   const busy=new Set(inFlight.map(j=>`${j.candidate_id}|${j.phase}`));
@@ -542,7 +542,7 @@ export async function enqueueExternalValidation(env,projectId,{limit=200}={}){
   const cands=await all(env.DB,`SELECT c.id FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
     AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=?)
     AND NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='external' AND r.evidence_revision=?)
-    AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=c.project_id AND j.type='compute_candidate' AND j.phase='external' AND j.status IN ('queued','running')
+    AND NOT EXISTS(SELECT 1 FROM jobs j INDEXED BY idx_jobs_project_type_status WHERE j.project_id=c.project_id AND j.type='compute_candidate' AND j.phase='external' AND j.status IN ('queued','running')
       AND json_extract(j.payload_json,'$.candidate_id')=c.id AND CAST(json_extract(j.payload_json,'$.evidence_revision') AS INTEGER)=?)
     ORDER BY c.boundary_score DESC LIMIT ?`,[projectId,cycle,rev,rev,rev,Math.max(1,Number(limit)||200)]);
   await enqueueMany(env,projectId,'compute_candidate',cands.map(c=>({candidate_id:c.id,phase:'external',cycle:0,evidence_revision:rev})),52);

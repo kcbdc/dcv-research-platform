@@ -334,7 +334,7 @@ if(typeof setInterval==='function')setInterval(async()=>{
   funnelPollBusy=true;
   try{await loadExternalMatrix();}catch(_){/* the loader reports API errors */}
   finally{funnelPollBusy=false;}
-},20000);
+},60000);   // v0.10.16: 20 s -> 60 s (each poll reads D1; the matrix changes at job cadence, not seconds)
 
 function scheduleProjectAux(d,force=false){
   if(!d?.project)return;

@@ -7,7 +7,7 @@ import { json, nowIso, uid, safeJson } from './lib/util.js';
 import { requireAdmin, routeAccessClass } from './lib/auth.js';
 import { all, one, run, enqueue, enqueueOnce, audit } from './lib/db.js';
 import { bust } from './lib/memo.js';
-import { processJobs, processFastLane, scheduleAll, advanceProject } from './lib/orchestrator.js';
+import { processJobs, processFastLane, scheduleAll, advanceProject, sweepDueDurable } from './lib/orchestrator.js';
 import { dispatchGithubActionsIfNeeded, githubRunnerStatus } from './lib/github_dispatch.js';
 import { generateReport, upgradeStoredReport, patchLiveHumanChecklist, patchLiveOfficialTable, patchLiveHumanPool, patchLegacyMatrixLabels, patchLiveMatrixTable } from './lib/report.js';
 import { buildThesisData, exportCsv, EXPORT_NAMES } from './lib/thesis.js';
@@ -39,6 +39,9 @@ function pathParts(url){ return new URL(url).pathname.split('/').filter(Boolean)
 // deadlock without turning the Worker into the normal heavy executor.
 export async function recoverHybridStall(env,{reason='self_heal'}={}){
   if(String(env.COMPUTE_EXECUTOR||'')!=='hybrid') return {status:'not_hybrid'};
+  // v0.10.16: the Cron safety net counts every queued heavy job; once every HYBRID_STALL_CHECK_SECONDS (180)
+  // is enough because a GitHub dispatch has a 180 s cooldown anyway.
+  if(reason==='worker_cron'&&!(await sweepDueDurable(env,'_global','hybrid_stall',Math.max(60,Number(env.HYBRID_STALL_CHECK_SECONDS||180))*1000)))return {status:'throttled'};
   const status=await githubRunnerStatus(env);
   if(!status.heavy_due) return {status:'no_heavy_work',runner:status};
   if(status.runner_active) return {status:'runner_active',runner:status};

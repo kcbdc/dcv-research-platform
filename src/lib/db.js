@@ -143,9 +143,16 @@ export async function claimJobs(env, limit=4) {
       WHEN type IN (${SHARED_FAST_JOB_TYPES.map(x=>`'${x}'`).join(',')}) THEN 6
       ELSE 5 END,`
     : '';
-  const jobs = await all(env.DB, `SELECT * FROM jobs INDEXED BY idx_jobs_claim WHERE status='queued' AND run_after<=?${laneSql}
+  // v0.10.16: Worker lanes claim a handful of job TYPES; walking idx_jobs_claim read every queued heavy job
+  // (hundreds) on each of the ~4 claims per minute. idx_jobs_status_type_run (migration 0042) seeks only the
+  // claimable types. Actions (github-hybrid, NOT IN filter) keeps the original index.
+  const claimSql=idx=>`SELECT * FROM jobs INDEXED BY ${idx} WHERE status='queued' AND run_after<=?${laneSql}
     AND CASE type WHEN 'collect_project' THEN 180 WHEN 'generate_report' THEN 100 WHEN 'advance_project' THEN 90 ELSE 60 END<=?
-    ORDER BY ${laneOrder} priority ASC, created_at ASC LIMIT ?`, [nowIso(), remaining, limit]);
+    ORDER BY ${laneOrder} priority ASC, created_at ASC LIMIT ?`;
+  const typed=/ AND \(?type IN \(/.test(laneSql)&&!/NOT IN/.test(laneSql);
+  let jobs;
+  if(typed){try{jobs=await all(env.DB,claimSql('idx_jobs_status_type_run'),[nowIso(),remaining,limit]);}catch(e){if(!/no such index/i.test(String(e?.message||e)))throw e;}}
+  if(!jobs)jobs=await all(env.DB,claimSql('idx_jobs_claim'),[nowIso(),remaining,limit]);
   if(!jobs.length&&remaining<180){const waiting=await one(env.DB,`SELECT 1 x FROM jobs WHERE status='queued' AND run_after<=? LIMIT 1`,[nowIso()]);if(waiting)env.RUNNER_BUDGET_DEFERRED=true;}
   const claimed=[];
   for (const j of jobs) {

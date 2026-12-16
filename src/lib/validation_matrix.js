@@ -104,12 +104,19 @@ export async function refreshValidationMatrix(env,projectId,{candidateId=null,ca
   const config=await one(env.DB,`SELECT constraints_json FROM project_config WHERE project_id=?`,[projectId]);
   const constraints=safeJson(config?.constraints_json,{});
   if(!cands.length)return {rows:0,cycle,revision:rev};
-  const runs=await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') AND (? IS NULL OR r.candidate_id IN (SELECT value FROM json_each(?))) ORDER BY r.created_at DESC`,[projectId,cycle,rev,scopeJson,scopeJson]);
+  // v0.10.16: a scoped refresh (one candidate after each compute job) is driven from the candidate ids, so it
+  // reads only that candidate's runs instead of every run of the revision (~10k D1 rows per compute job).
+  const runs=scoped
+    ?await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM json_each(?) j JOIN simulation_runs r ON r.candidate_id=j.value
+        WHERE r.project_id=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') ORDER BY r.created_at DESC`,[scopeJson,projectId,rev])
+    :await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') ORDER BY r.created_at DESC`,[projectId,cycle,rev]);
   const targetIds=scoped?new Set(scoped):null;
   const runMap=latestByCandidate(targetIds?runs.filter(r=>targetIds.has(r.candidate_id)):runs);
   // Human gate: 'human_recompute' (robust-confirmed candidates, drives approval) wins over 'human_screen'
   // (same current-revision reviewer-model recompute for every other Synthetic-passing candidate, display only).
-  const humans=await all(env.DB,`SELECT candidate_id,validation_type,status,result_json FROM validations WHERE project_id=? AND evidence_revision=? AND validation_type IN ('human_recompute','human_screen') AND (? IS NULL OR candidate_id IN (SELECT value FROM json_each(?))) ORDER BY created_at DESC`,[projectId,rev,scopeJson,scopeJson]);
+  const humans=scoped
+    ?await all(env.DB,`SELECT v.candidate_id,v.validation_type,v.status,v.result_json FROM json_each(?) j JOIN validations v ON v.candidate_id=j.value WHERE v.project_id=? AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') ORDER BY v.created_at DESC`,[scopeJson,projectId,rev])
+    :await all(env.DB,`SELECT candidate_id,validation_type,status,result_json FROM validations WHERE project_id=? AND evidence_revision=? AND validation_type IN ('human_recompute','human_screen') ORDER BY created_at DESC`,[projectId,rev]);
   const humanMap=new Map();
   for(const h of humans){
     if(targetIds&&!targetIds.has(h.candidate_id))continue;
@@ -169,7 +176,15 @@ export async function getValidationMatrix(env,projectId){
   // the OLDEST cached row (per-candidate refreshes never advance that minimum), so practically every GET
   // rebuilt all 192 rows, and a "legacy NA" probe loaded every stress result_json into the Worker. Both blew
   // the CPU limit (intermittent 503). Now at most MATRIX_INLINE_REFRESH candidates are rebuilt per request.
-  const staleIds=await staleMatrixCandidates(env,projectId,{cycle:currentCycle,rev:currentRev,rows});
+  // v0.10.16: the dashboard polls this endpoint. The per-candidate staleness probe (~600 D1 rows) runs at most
+  // every MATRIX_STALE_CHECK_SECONDS (default 300) per project; rows written by compute jobs are already fresh.
+  let staleIds=[];
+  const legacyOnly=rows.some(r=>Number(safeJson(r.detail_json,{}).rules_version||0)!==MATRIX_RULES_VERSION);
+  const checkMs=Math.max(0,Number(env.MATRIX_STALE_CHECK_SECONDS??300))*1000;
+  let checkDue=true;
+  const total=Number((await one(env.DB,`SELECT candidate_total n FROM project_cycle_stats WHERE project_id=? AND research_cycle=?`,[projectId,currentCycle]).catch(()=>null))?.n??-1);
+  if(checkMs>0&&rows.length&&!legacyOnly&&(total<0||rows.length>=total)){try{const {sweepDueDurable}=await import('./orchestrator.js');checkDue=await sweepDueDurable(env,projectId,'matrix_stale_check',checkMs);}catch(_){checkDue=true;}}
+  if(checkDue)staleIds=await staleMatrixCandidates(env,projectId,{cycle:currentCycle,rev:currentRev,rows});
   // On the production Worker (hybrid/github-actions executor) rebuilding even a few rows can exceed the CPU
   // limit, so the default there is 0: cached rows are served and a background job rebuilds the rest.
   const onWorker=['hybrid','github-actions'].includes(String(env.COMPUTE_EXECUTOR||''))&&env.EXTERNAL_RUNTIME!=='github-actions';

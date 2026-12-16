@@ -1,3 +1,9 @@
+## v0.10.16 — D1 rows-read reduction
+- Fix v0.10.14 regression: stranded-candidate sweep scanned the jobs table per candidate; in-memory throttles reset per isolate. Durable sweep throttle (migration 0042 maintenance_sweeps).
+- Worker job claims seek idx_jobs_status_type_run (0042); Cron safety-net advance every ADVANCE_TICK_MINUTES (10); hybrid stall check every 180 s; runner status probes 1 row while the runner is active.
+- Scoped matrix refresh reads only the target candidate's runs; matrix staleness probe every 300 s; dashboard poll 60 s.
+- Robust probe from event-driven advances every ROBUST_SWEEP_SECONDS (120).
+
 ## v0.10.15 — Interim G3 no longer waits for every confirmed candidate; /thesis snapshot; background matrix refresh
 - Interim validation runs for robust-complete confirmed candidates (at most every INTERIM_VALIDATE_MINUTES).
 - GET /thesis serves a stored snapshot built by build_thesis_snapshot (migration 0041) instead of rebuilding ~830 KB per request.

@@ -315,3 +315,19 @@ test('v0.10.14b /thesis is served from a background snapshot; matrix rebuild mov
   const out = await processJobs({ ...env, COMPUTE_EXECUTOR: 'github-actions', EXTERNAL_RUNTIME: 'github-actions' });
   assert.ok(out.length >= 1);
 });
+
+test('v0.10.16 recovery sweeps are throttled durably (survive isolate restarts) and claims seek by job type', async () => {
+  const { sweepDueDurable } = await import('../src/lib/orchestrator.js');
+  const env = await base();
+  assert.equal(await sweepDueDurable(env, 'p', 'x', 300000), true);
+  // a new isolate = new in-memory store; emulate by a fresh env object wrapping a different DB handle on the same data
+  const env2 = { DB: { ...env.DB, prepare: env.DB.prepare, batch: env.DB.batch, raw: env.DB.raw } };
+  assert.equal(await sweepDueDurable(env2, 'p', 'x', 300000), false, 'D1 row blocks the second isolate');
+  env.DB.raw.exec(`UPDATE maintenance_sweeps SET last_at='2000-01-01T00:00:00.000Z'`);
+  const env3 = { DB: { ...env.DB, prepare: env.DB.prepare, batch: env.DB.batch, raw: env.DB.raw } };
+  assert.equal(await sweepDueDurable(env3, 'p', 'x', 300000), true);
+  const plan = env.DB.raw.prepare(`EXPLAIN QUERY PLAN SELECT * FROM jobs INDEXED BY idx_jobs_status_type_run WHERE status='queued' AND run_after<=? AND type IN ('advance_project','validate_project') ORDER BY priority`).all('z').map(x => x.detail).join('|');
+  assert.match(plan, /idx_jobs_status_type_run \(status=\? AND type=\? AND run_after<\?\)/);
+  const src = fs.readFileSync('src/lib/orchestrator.js', 'utf8');
+  assert.doesNotMatch(src.slice(src.indexOf('export async function recoverStrandedCandidates'), src.indexOf('// v0.10.14 — rolling')), /SELECT COUNT\(\*\) FROM jobs f WHERE/);
+});

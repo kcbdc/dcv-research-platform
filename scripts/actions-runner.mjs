@@ -5,6 +5,7 @@ import {createD1Rest} from './lib/d1-rest.mjs';
 import {acquireRunner,heartbeatRunner,releaseRunner} from './lib/actions-runtime.mjs';
 import {scheduleAll,processJobs} from '../src/lib/orchestrator.js';
 import {scheduleLab} from '../src/lib/lab.js';
+import {processAutonomyTick} from '../src/lib/lab_autonomy.js';
 export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220,maxRows=Infinity}={}){
  const token=await acquireRunner(env);if(!token)return {status:'runner_already_active',jobs:0};
  const started=Date.now();let completed=0,failures=0,primaryError=null,lastHeartbeat=0;
@@ -19,15 +20,18 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220,maxRows
   const initial=due?[]:await scheduleAll(env,{process:false});
   const first=Array.isArray(initial)?initial:[];
   completed+=first.length;failures+=first.filter(r=>!r.ok).length;
-  // Worker already drives the lab independently; reserve Actions fallback before compute consumes its budget.
-  if(env.AI&&env.LAB_RUN_ON_WORKER!=='true'&&(!env.DB.remaining||env.DB.remaining>=100)){const lab=await scheduleLab(env);if(lab.error)failures++;}
+  // Reserve a due autonomous research step before the heavy compute queue can exhaust the runner.
+  let autonomousHandled=false;
+  if(env.AI&&seconds>=180&&(typeof env.DB.remaining!=='number'||env.DB.remaining>=100)){try{const a=await processAutonomyTick(env);autonomousHandled=a.status!=='idle';}catch(e){if(!/no such table|D1_SCHEMA_MISSING/.test(String(e.message)+' '+String(e.code)))throw e;}}
+  // Worker already drives the legacy lab independently.
+  if(!autonomousHandled&&env.AI&&env.LAB_RUN_ON_WORKER!=='true'&&(!env.DB.remaining||env.DB.remaining>=100)){const lab=await scheduleLab(env);if(lab.error)failures++;}
   while(Date.now()-started<seconds*1000&&completed<maxJobs&&Number(env.DB.rowsRead||0)<maxRows&&!env.RUNNER_RATE_LIMIT_DEFERRED&&(typeof env.DB.remaining==='number'?env.DB.remaining>=60:env.DB.calls<maxCalls-80)){
    await beat();
    const results=await processJobs(env);if(!results.length)break;
    completed+=results.filter(r=>!r.deferred).length;failures+=results.filter(r=>!r.ok&&!r.deferred).length;if(results.some(r=>r.deferred&&r.reason!=='scope_changed')){env.RUNNER_BUDGET_DEFERRED=true;break;}
   }
   if(typeof env.DB.remaining==='number'&&env.DB.remaining<60)env.RUNNER_BUDGET_DEFERRED=true;
-  if(!env.RUNNER_BUDGET_DEFERRED&&env.AI&&env.LAB_RUN_ON_WORKER==='true'&&Date.now()-started<(seconds-50)*1000&&env.DB.calls<maxCalls-100){await heartbeatRunner(env,token);const lab=await scheduleLab(env);if(lab.error)failures++;}
+  if(!autonomousHandled&&!env.RUNNER_BUDGET_DEFERRED&&env.AI&&env.LAB_RUN_ON_WORKER==='true'&&Date.now()-started<(seconds-50)*1000&&env.DB.calls<maxCalls-100){await heartbeatRunner(env,token);const lab=await scheduleLab(env);if(lab.error)failures++;}
   let progress=null;
   if(typeof env.DB.remaining!=='number'||env.DB.remaining>0){
    const result=await env.DB.batch([

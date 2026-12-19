@@ -102,6 +102,7 @@ export async function freezeBoundaryStudy(env,project,input={}){
  const refs={source_protocol:await putInput(env,project,'source_protocol',protocol.protocol),grid:await putInput(env,project,'grid',grid),config:await putInput(env,project,'config',config),constraints:await putInput(env,project,'constraints',execution.constraints),calibration:await putInput(env,project,'calibration',cal)};
  const alpha=.05,family=grid.length*active.length*ids.length*(6+(config.noninferiority?3:0));
  const spec={schema:STUDY_SCHEMA,engine:ENGINE_VERSION,algorithm:'episode-hoeffding-grid-v1',cycle:Number(p.research_cycle),revision:Number(p.evidence_revision),source_protocol_hash:protocol.protocol_hash,source_content_hash:sourceContentHash,protocol:refs,environment:envs,blocks,minimum_region_gain:minimum,settings,reference_profiles:referenceProfiles,alpha,family,seed_namespace:await sha256Hex(stableStringify({schema:STUDY_SCHEMA,project,source:protocol.protocol_hash,refs,environment:envs,settings,blocks,minimum})),grid_count:grid.length,estimated_steps:steps,question:'불완전한 인간 감독과 AI 판단이 결합된 환경에서 인간의 판별력, 개입 비용 및 정보 제약에 따라 안전한 의사결정 위임의 경계는 어떻게 변화하는가?',scope:'prospectively registered simulation extension; conditional on frozen data and assumptions; not external outcome validation or independent empirical replication'};
+ if(input.new_execution_revision===true){if(!/^[0-9a-f]{40,64}$/i.test(env.RUNNER_CODE_REVISION||''))throw Error('attested_execution_revision_required');spec.registration_code_revision=env.RUNNER_CODE_REVISION;}
  const hash=await sha256Hex(stableStringify(spec));
  const existing=await one(env.DB,'SELECT study_hash FROM boundary_studies WHERE project_id=? AND study_hash=?',[project,hash]);
  if(existing)return {hash,spec,already_frozen:true};
@@ -273,4 +274,22 @@ export async function boundaryReport(env,project,hash){
  for(const [key,table] of [['authority_k',s.byAuthority],['sigma',s.byNoise]])for(const row of table)for(const id of ids){const c=row.conditions[id];lines.push('| '+key+' | '+row[key]+' | '+id+' | '+c.pass+' | '+c.fail+' | '+c.hold+' | '+pct(c.lower)+' ~ '+pct(c.upper)+' |');}
  lines.push('','## 8. 동결된 의존성','','- Source protocol: '+s.spec.source_protocol_hash,...Object.entries(s.spec.protocol).map(([k,v])=>'- '+k+': '+v),...Object.entries(s.spec.environment).map(([k,v])=>'- '+k+': '+(v.hash||'missing')+' ('+v.source+')'));
  return {hash,kind:s.status==='RESEARCH_ANALYSIS_COMPLETE'?'FINAL_RESEARCH':'INTERIM_RESEARCH',markdown:lines.join('\n')};
+}
+
+// Same-engine internal reproduction, NOT a claim of independent external validation.
+export async function replayBoundaryUnit(env,project,payload){
+ const study=await getStudy(env,project,payload.hash),s=study.spec;
+ if(s.schema!==STUDY_SCHEMA||s.engine!==ENGINE_VERSION||s.algorithm!=='episode-hoeffding-grid-v1')throw Error('boundary_replay_engine_version_mismatch');
+ const original=await one(env.DB,'SELECT result_json,result_hash FROM boundary_tasks WHERE project_id=? AND study_hash=? AND candidate_id=? AND environment=? AND arm=?',[project,payload.hash,payload.candidate_id,payload.environment,payload.arm]);
+ if(!original?.result_hash||!original.result_json)throw Error('boundary_replay_missing_original');
+ const originalHash=await sha256Hex(stableStringify(JSON.parse(original.result_json)));
+ const grid=await getInput(env,project,s.protocol.grid,'grid'),candidate=grid.find(x=>x.id===payload.candidate_id);
+ if(!candidate||!s.environment[payload.environment]?.hash||!arms[payload.arm])throw Error('boundary_replay_invalid_task');
+ const config=await getInput(env,project,s.protocol.config,'config'),constraints=await getInput(env,project,s.protocol.constraints,'constraints');
+ const scenarios=await getInput(env,project,s.environment[payload.environment].hash,'environment:'+payload.environment);
+ const human=payload.arm==='empirical'?await getInput(env,project,study.human_input_hash,'human'):null;
+ const result=runBoundaryUnit({spec:s,candidate,environment:payload.environment,scenarios,profiles:human?human.profiles:s.reference_profiles,config,constraints});
+ result.study_hash=payload.hash;result.human_input_hash=human?study.human_input_hash:null;
+ const actual=await sha256Hex(stableStringify(result));
+ return {status:originalHash===original.result_hash&&actual===original.result_hash?'MATCH':'MISMATCH',expected:original.result_hash,actual,original_hash:originalHash,code_revision:env.RUNNER_CODE_REVISION||'UNATTESTED_LOCAL'};
 }

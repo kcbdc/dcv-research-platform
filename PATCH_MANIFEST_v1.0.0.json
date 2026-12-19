@@ -1,0 +1,114 @@
+{
+  "version": "1.0.0",
+  "base_version": "0.11.0",
+  "migration": "0046_autonomous_research_lab.sql",
+  "files": [
+    {
+      "path": "CHANGELOG.md",
+      "sha256": "64b25ab043c0af52bcb77dbf23613e8bed294eaae6352c68d84bf00cd6b24950",
+      "bytes": 52527
+    },
+    {
+      "path": "PATCH_NOTES_v1.0.0.md",
+      "sha256": "462558f8691d66862363180c733c1e9ee94df245048ebe6aec0f63ca67aa0c19",
+      "bytes": 3669
+    },
+    {
+      "path": "migrations/0046_autonomous_research_lab.sql",
+      "sha256": "c9f36c11853a921d739ba5b153561eea3e980b2ebba7c60d61fc08e8d900794d",
+      "bytes": 2863
+    },
+    {
+      "path": "package-lock.json",
+      "sha256": "4b2671dbfaacc014f0a8ac5bc7e2a62426b7b5f37fe26e54e834f2b033c6a5d3",
+      "bytes": 49468
+    },
+    {
+      "path": "package.json",
+      "sha256": "a5855bd398db816c0b46487d9b1f7f609721b103e1d20b67b740102dea1db058",
+      "bytes": 1334
+    },
+    {
+      "path": "public/index.html",
+      "sha256": "22d750983aff2ac2e5af9ab8e745ffcfc840288838f68215d917ba27dd687b4f",
+      "bytes": 30596
+    },
+    {
+      "path": "public/lab.js",
+      "sha256": "8d86e47a434b520a0292a25aa7f18e9971c675c61b820b6952359725e64fd624",
+      "bytes": 31617
+    },
+    {
+      "path": "scripts/actions-runner.mjs",
+      "sha256": "e97bfe1be09b39073d73fab95e696f68eacac827f09f3cbc1e4153ce43e06cde",
+      "bytes": 8500
+    },
+    {
+      "path": "scripts/prepare-lab-code.mjs",
+      "sha256": "adc9439aaa3f9cc31c4f0d178dc29674bfefd84d41e61647f7936027425e519c",
+      "bytes": 1005
+    },
+    {
+      "path": "src/lib/human_boundary.js",
+      "sha256": "dd9bb2473a7fdcb180e7348ac80f13bb61cae845b2f43481d69608510359b733",
+      "bytes": 36101
+    },
+    {
+      "path": "src/lib/lab.js",
+      "sha256": "e8a8aca13655d1ded42da57d034320357bc6a5beb3b89ac93aa8e4e49cb3275a",
+      "bytes": 51317
+    },
+    {
+      "path": "src/lib/lab_auto_replay.js",
+      "sha256": "2149e1064eda9ef2d115f1e7407f1d21dedcb4227464548a632448288fcf0534",
+      "bytes": 2886
+    },
+    {
+      "path": "src/lib/lab_autonomy.js",
+      "sha256": "22f82bf6a997a56749071e13c0c333d4a1fdb3c47c44c8e9cdcaba7f865d4378",
+      "bytes": 30088
+    },
+    {
+      "path": "src/lib/lab_code_bundle.js",
+      "sha256": "631a0924ea96eeb7936f4eb1f4981aa2c75e68c8d55d77ae6db3449b8b478348",
+      "bytes": 934676
+    },
+    {
+      "path": "src/lib/lab_package.js",
+      "sha256": "0eaf726421f0c4a410a3b7c6f535f4f48f79bd3ff412a56ecc41b6f0377ebf75",
+      "bytes": 12231
+    },
+    {
+      "path": "src/lib/orchestrator.js",
+      "sha256": "18bf3989370a116e7d5d94bfdb4266c2b855097949243bfc594663954ad4b740",
+      "bytes": 48339
+    },
+    {
+      "path": "src/lib/util.js",
+      "sha256": "1956319bdc0dbaec8ca3465e3f61fa20ef2de447b747b23cab3070d55b3a1818",
+      "bytes": 1973
+    },
+    {
+      "path": "tests/v0118_human_boundary.test.mjs",
+      "sha256": "03ec4dd426e0c7403db75284f9367078ad87fcd06f9a63f22cd140f0b1ad1b9f",
+      "bytes": 5398
+    },
+    {
+      "path": "tests/v100_autonomy.test.mjs",
+      "sha256": "c422c6f0aaa8c6e9648209664b6bf65e02fffc1c863fcea2227f0fab9699b3fe",
+      "bytes": 5312
+    }
+  ],
+  "tests": {
+    "full_suite": {
+      "pass": 402,
+      "fail": 0
+    },
+    "final_focused_after_runner_scheduling_change": {
+      "pass": 11,
+      "fail": 0
+    }
+  },
+  "deployment": "not_performed",
+  "live_external_calls": "not_verified"
+}

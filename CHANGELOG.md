@@ -1,3 +1,10 @@
+# v1.0.0 — Autonomous academic research
+
+- Evidence-scoped autonomous DAG, real task artifacts and frozen literature manifest.
+- Role-separated challenge, response, revision and advisory re-review; bounded budgets and leases.
+- Actual same-engine boundary replay and separate human signoff against exact document/evidence/source hashes.
+- Independent draft package, reproducibility audit and operator controls; existing research data retained.
+
 ## v0.11.0 — AI research lab integrity
 - Integrate common human analysis, independent H1–H8 simulation results and research verdicts into lab evidence.
 - Evidence-linked quantitative tokens, narrative quarantine, substantive review tied to exact document and evidence hashes.

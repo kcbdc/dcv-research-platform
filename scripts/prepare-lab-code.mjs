@@ -3,7 +3,7 @@ import path from 'node:path';
 const files=[];
 for(const directory of ['src/lib','src/data','migrations']){
  for(const entry of fs.readdirSync(directory,{withFileTypes:true})){
-  if(!entry.isFile()||entry.name.startsWith('lab_'))continue;
+  if(!entry.isFile()||entry.name.startsWith('lab_')&&entry.name!=='lab_auto_replay.js')continue;
   const name=path.posix.join(directory,entry.name);
   if(/\.(js|sql)$/.test(name))files.push({name,data:fs.readFileSync(name,'utf8')});
  }

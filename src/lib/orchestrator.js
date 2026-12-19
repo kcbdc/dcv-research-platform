@@ -1,3 +1,4 @@
+import {executeAutoReplay} from './lab_auto_replay.js';
 import {executeBoundaryTask} from './human_boundary.js';
 import {finishResearchOutcome} from './research_outcome.js';
 import {executeFinal} from './research_final.js';
@@ -366,6 +367,7 @@ export async function advanceProject(env,projectId){
 async function execute(env,job){
   const payload=JSON.parse(job.payload_json||'{}'); const id=job.project_id;
   switch(job.type){
+    case 'lab_boundary_replay': return executeAutoReplay(env,id,payload);
     case 'boundary_compute': return executeBoundaryTask(env,id,payload);
     case 'research_confirm_final': return executeFinal(env,id,payload.hash);
     case 'seed_empirical_panel': return seedBundledEmpiricalPanel(env,id);

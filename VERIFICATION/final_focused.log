@@ -1,0 +1,19 @@
+✔ public Worker cannot execute research jobs or lab tasks in Actions mode (3.87586ms)
+✔ D1 REST preserves binary bindings and SQL quoted question marks (1.023201ms)
+✔ D1 REST sends one transactional batch and honors a hard call budget (10.388648ms)
+✔ global lease excludes other runners and stale owners cannot release new leases (171.097708ms)
+✔ interrupted candidate unit resumes stored results without duplicating evidence or follow-ups (167.922418ms)
+✔ Actions orchestration works against authenticated REST adapter and durable database (184.206759ms)
+✔ registered H scenarios vary discrimination at fixed conditional acceptance anchor (1.19041ms)
+✔ frozen parallel arms run on actual engine, negative human results do not stop research, policy independent (247.617973ms)
+✔ autonomous DAG runs all ten roles, responds, revises and challenges again; draft output cannot approve policy (407.665639ms)
+✔ waiting for empirical evidence does not fabricate a completed run; changed revision supersedes (56.011866ms)
+✔ call budget and live lease are fail-closed (216.087939ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 948.112498

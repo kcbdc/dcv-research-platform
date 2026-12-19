@@ -45,7 +45,7 @@ if(snapshot.episodes.length>=6){const fit=fitReducedForm(snapshot.episodes);asse
 const h=snapshot.human;if(Number(h.n)>0)assert.deepEqual(wilson(Number(h.appropriate||0),Number(h.n)),snapshot.diagnostics.human.appropriate_reliance,'Human interval mismatch');
 console.log(JSON.stringify({ok:true,scope:'hash, materialized candidate total, bounded evidence samples, OLS and human Wilson interval',full_seed_replay:false},null,2));
 `;
-export async function buildLabPackage(campaign,snapshot,documents,sources,journals,reviews=[],replication=null,substantive=null){
+export async function buildLabPackage(campaign,snapshot,documents,sources,journals,reviews=[],replication=null,substantive=null,autonomy=null){
  const config=safeJson(campaign.config_json),docs=new Map(documents.map(d=>[d.section,d.markdown]));
  const readiness=labReadiness(campaign,snapshot,documents,sources,journals,reviews,replication,substantive);
  const title=campaign.title,notice=`Package status: ${readiness.status}. Generated ${nowIso()}.\n\nThis is an AI-assisted research draft. Real authors must verify every claim, citation, ethics declaration and journal requirement before submission. Journal acceptance has not been obtained.\n\n`;
@@ -69,6 +69,7 @@ export async function buildLabPackage(campaign,snapshot,documents,sources,journa
   {name:'data/literature.json',data:JSON.stringify(sources)},{name:'data/journal_evidence.json',data:JSON.stringify(journals)},{name:'data/independent_replay_review.json',data:JSON.stringify(replication)},
   {name:'figures/candidate_classifications.png',data:image},...REPLICATION_CODE,
   {name:'README.md',data:'# Reproduction\n\nRun `npm run reproduce` using Node 22 or newer. No network or D1 connection is needed for snapshot hash, reduced-form OLS, candidate totals and human Wilson interval checks.\n\nThe supplied simulation engine and schema document the original model. Full seed replay is not certified by these aggregate checks. Reconstructed historical rows and model-conditional assumptions must be disclosed. Human records are exported only as aggregate counts; participant identifiers are excluded.\n'}];
+ if(autonomy)supplementFiles.push({name:"data/autonomous_research_audit.json",data:JSON.stringify(autonomy)});
  const supplement=await labZip(supplementFiles);
  const doc=(md)=>buildDocx(md,{images,title,author:config.authors.map(a=>a.name).join('; ')||'DCV Research Lab AI draft'});
  const files=[{name:'1_Manuscript.docx',data:doc(manuscript)},{name:'2_Cover_Letter.docx',data:doc(cover)},
@@ -76,6 +77,7 @@ export async function buildLabPackage(campaign,snapshot,documents,sources,journa
   {name:'5_Highlights.docx',data:doc(highlights)},{name:'6_Online_Supplementary_Appendices.docx',data:doc(appendix)},
   {name:'README_SUBMISSION_STATUS.txt',data:notice+'Blocking issues:\n'+readiness.blockers.map(b=>'- '+b).join('\n')}];
  const manifest={schema:'DCV-SUBMISSION-PACKAGE-1',project_id:snapshot.project.id,snapshot_digest:snapshot.digest,created_at:nowIso(),readiness,files:[]};
+ if(autonomy)manifest.autonomy={run_id:autonomy.run_id,document_hash:autonomy.document_hash,source_manifest_hash:autonomy.source_manifest_hash,replay:autonomy.replay,scope:autonomy.scope};
  for(const file of files)manifest.files.push({name:file.name,bytes:typeof file.data==='string'?new TextEncoder().encode(file.data).length:file.data.length,sha256:await sha256Bytes(file.data)});
  files.push({name:'manifest.json',data:JSON.stringify(manifest,null,2)});
  const bytes=await labZip(files);

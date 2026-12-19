@@ -1,3 +1,4 @@
+import {processAutonomyTick,autonomyApi} from './lab_autonomy.js';
 import {auditLabNarrative,renderEvidenceTokens,syncResearchWork,executeResearchAction,evaluateWork,manuscriptHash,substantiveReview,registerSubstantiveReview} from './lab_research.js';
 import {one,all,run} from './db.js';
 import {uid,nowIso,safeJson,json,sha256Hex} from './util.js';
@@ -320,6 +321,7 @@ export async function scheduleLab(env){
    const p=await one(env.DB,`SELECT p.id FROM projects p WHERE p.id=(SELECT id FROM projects ORDER BY created_at DESC LIMIT 1) AND NOT EXISTS(SELECT 1 FROM lab_campaigns l WHERE l.project_id=p.id)`);
    if(p)await createLabCampaign(env,p.id);
   }
+  try{const auto=await processAutonomyTick(env);if(auto.status!=='idle')return auto;}catch(e){if(!/no such table/.test(String(e)))throw e;}
   return await processLabTick(env);
  }catch(e){console.error('research_lab_scheduler',String(e));return {status:'unavailable',error:String(e)};}
 }
@@ -354,6 +356,8 @@ export async function labApi(request,env,projectId,parts){
  }catch(e){if(/no such table/.test(String(e)))return json({error:'lab_migration_required',migration:'0017_research_lab.sql'},503);throw e;}}
  if(method==='POST'&&!action)return json(await createLabCampaign(env,projectId,await request.json()),201);
  const c=await one(env.DB,'SELECT * FROM lab_campaigns WHERE project_id=?',[projectId]);if(!c)return json({error:'lab_not_started'},404);
+ if(['autonomous','autonomous-download'].includes(action))return autonomyApi(request,env,c,action);
+ if(method!=='GET'&&['resume','deadline','finalize','repair','rebuild'].includes(action)){const live=await one(env.DB,"SELECT id FROM lab_auto_runs WHERE campaign_id=? AND status IN ('PREPARING','RUNNING','WAIT_EVIDENCE','PAUSED','WAIT_HUMAN_REVIEW','PACKAGING')",[c.id]);if(live)return json({error:'autonomous_run_active'},409);}
  if(['POST','PUT'].includes(method)&&action==='deadline')return json(await extendLabDeadline(env,c,await request.json()));
  if(method==='POST'&&action==='finalize'){
   if(c.status!=='active')return json({error:'campaign_not_active'},409);

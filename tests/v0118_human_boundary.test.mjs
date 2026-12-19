@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {makeDb} from './helpers/d1shim.mjs';
 import {seedProject} from './helpers/seed.mjs';
 import {ensureFrozenProtocol} from '../src/lib/rigor.js';
-import {freezeBoundaryStudy,attachBoundaryHuman,queueBoundaryStudy,executeBoundaryTask,boundarySummary,boundaryReport,recordBoundaryPolicy,boundaryTaskDetail,assumedProfiles,profileInfo,contrastVerdict} from '../src/lib/human_boundary.js';
+import {freezeBoundaryStudy,attachBoundaryHuman,queueBoundaryStudy,executeBoundaryTask,boundarySummary,boundaryReport,recordBoundaryPolicy,boundaryTaskDetail,replayBoundaryUnit,assumedProfiles,profileInfo,contrastVerdict} from '../src/lib/human_boundary.js';
 test('registered H scenarios vary discrimination at fixed conditional acceptance anchor',()=>{
  const p=assumedProfiles();
  assert.equal(profileInfo(p.H1).H,null);
@@ -32,6 +32,12 @@ test('frozen parallel arms run on actual engine, negative human results do not s
  DB.raw.prepare('INSERT INTO reviewer_models(id,project_id,version,model_json,created_at,research_cycle,evidence_revision) VALUES(?,?,?,?,?,?,?)').run('m',id,1,JSON.stringify(model),now,p.research_cycle,p.evidence_revision);
  await attachBoundaryHuman(env,id,hash);await queueBoundaryStudy(env,id,hash);await runJobs();
  d=await boundarySummary(env,id,hash);assert.equal(d.status,'RESEARCH_ANALYSIS_COMPLETE');assert.equal(d.human.performance,'FAIL');assert.equal(d.human.model_id,'m');assert.equal(d.progress.completed,d.progress.total);assert.equal(d.profiles.find(x=>x.id==='H3').available,true);
+ const cell={hash,candidate_id:'cand_0',environment:'confirmation',arm:'reference'};
+ assert.equal((await replayBoundaryUnit(env,id,cell)).status,'MATCH');
+ const original=DB.raw.prepare("SELECT result_hash FROM boundary_tasks WHERE study_hash=? AND candidate_id=? AND environment=? AND arm=?").get(hash,cell.candidate_id,cell.environment,cell.arm).result_hash;
+ DB.raw.prepare("UPDATE boundary_tasks SET result_hash='tampered' WHERE study_hash=? AND candidate_id=? AND environment=? AND arm=?").run(hash,cell.candidate_id,cell.environment,cell.arm);
+ assert.equal((await replayBoundaryUnit(env,id,cell)).status,'MISMATCH');
+ DB.raw.prepare("UPDATE boundary_tasks SET result_hash=? WHERE study_hash=? AND candidate_id=? AND environment=? AND arm=?").run(original,hash,cell.candidate_id,cell.environment,cell.arm);
  const state=DB.raw.prepare('SELECT status,current_stage FROM projects').get();
  const r=await boundaryReport(env,id,hash);assert.equal(r.kind,'FINAL_RESEARCH');assert.match(r.markdown,/FAIL/);
  await assert.rejects(recordBoundaryPolicy(env,id,hash,{candidate_id:'cand_0',decision:'APPROVE',reviewer:'PI',rationale:'test'}),/prerequisites/);

@@ -1,3 +1,4 @@
+import {executeBoundaryTask} from './human_boundary.js';
 import {finishResearchOutcome} from './research_outcome.js';
 import {executeFinal} from './research_final.js';
 import { claimJobs, finishJob, enqueue, enqueueOnce, enqueueMany, pruneJobs, wakeDueJobs, all, one, run, audit, latestReviewerFit } from './db.js';
@@ -365,6 +366,7 @@ export async function advanceProject(env,projectId){
 async function execute(env,job){
   const payload=JSON.parse(job.payload_json||'{}'); const id=job.project_id;
   switch(job.type){
+    case 'boundary_compute': return executeBoundaryTask(env,id,payload);
     case 'research_confirm_final': return executeFinal(env,id,payload.hash);
     case 'seed_empirical_panel': return seedBundledEmpiricalPanel(env,id);
     case 'define_project': { const r=await defineProject(env,id); if(r.status==='CONFIRM') await enqueue(env,id,'collect_project',{},20); return r; }

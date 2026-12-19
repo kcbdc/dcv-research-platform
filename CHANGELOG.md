@@ -1,3 +1,9 @@
+## v0.10.18 — Parallel human-boundary research
+- Independent immutable input snapshots, registered H1–H8 simulation extensions and conditional human-model attachment.
+- Finite-grid feasible-region bounds, simultaneous episode intervals, preregistered contrasts and read-only reports.
+- Append-only policy suitability review with fail-closed independent evidence prerequisites.
+- Admin dashboard and GitHub heavy-lane tasks; existing research data/statuses unchanged.
+
 ## v0.10.17 — Research integrity / evidence lineage
 - Separate fit success from minimum discrimination gate; preserve negative human evidence and allow empirical recomputation.
 - Immutable human dataset snapshots shared by review model, thesis statistics and GLMM export; exploratory inclusion sensitivity and quality flag reasons.

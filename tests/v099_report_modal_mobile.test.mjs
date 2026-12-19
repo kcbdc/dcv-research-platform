@@ -1,3 +1,4 @@
+import {APP_VERSION} from '../src/lib/util.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -14,5 +15,5 @@ test("rendered report has mobile manuscript typography and full-screen safe area
   assert.match(css,/#reportModal \.report-html h1/);
   assert.match(css,/word-break:keep-all!important/);
   assert.match(css,/#reportModal \.report-modal-content\{height:100dvh!important/);
-  assert.match(html,/style\.css\?v=0\.10\.16/);
+  assert.ok(html.includes('/style.css?v='+APP_VERSION));
 });

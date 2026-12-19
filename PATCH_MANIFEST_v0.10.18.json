@@ -1,0 +1,25 @@
+{
+  "version": "0.10.18",
+  "requires": "0.10.17",
+  "kind": "changed_files_only",
+  "files": {
+    "package.json": "c4e1508b98d2f8517dfef16e46a1590d4ebd0cb6c1f16c09056c94c44d901bed",
+    "package-lock.json": "747d7e4ae6201e466c9adb15d5e4556f7f6aa2c5ac1a43ea31a729187ae6c0cf",
+    "PATCH_NOTES_v0.10.18.md": "9ea7da379f36e1d5d5d822c781162b877e33b0c229997a5de738ba4dda36e43c",
+    "CHANGELOG.md": "d29804db7d462abf89e3f458cabadf122c5ced9c687f95e5effa4829db7d4df8",
+    "src/index.js": "dc995fbdac97fda17316d026b00b9283f26378781db83612ccac48f300f3d77d",
+    "migrations/0044_human_boundary_studies.sql": "e28484935cf312a648cdea1398218f249a938b9b8a7f72eb5dc153ce9faceb6f",
+    "public/index.html": "8d60eb3c73f8285738d022f5ba0c36697fa2e80bf93858fac154563f22425fe0",
+    "public/app.js": "6fb2af57a11ba35ee92b92615964cef079aa1d6dd4afb2b63d1d8560ce0a3cc3",
+    "tests/v098_mobile_content_containment.test.mjs": "a1012a99cc23bdc03dff10e8c1f236fe0b25c2e4fb750ed33d3b1c0099dbb627",
+    "tests/v096_region_text_wrap.test.mjs": "fc2585bd24191b070c4c865a4a7b6be9066d08d0b3b06f7768514da74a97c809",
+    "tests/v099_report_modal_mobile.test.mjs": "f9a3e7c45b1963209c1412e7978c1c6e2726ccf9741c8c82cf5c8c8a6c2810c0",
+    "tests/v091_mobile_blank_screen.test.mjs": "c2c6a3bb9404d0d3576843b725ed571ea2496e32db526724c75dce0de7f07b03",
+    "tests/v0118_human_boundary.test.mjs": "392ebf3d191c3a8ac7eb247160c24e7d77a4e798d13ee15c579b775c71aa6d4c",
+    "src/lib/human_boundary.js": "6133ee3643ead349719415ff02c09683b7201a4f8fe14a0020f9113456d83715",
+    "src/lib/lab_code_bundle.js": "9c3fc640fb2cf32ab9a16b862bb846d88e93748ee9479da15e37fe20ca8bb937",
+    "src/lib/util.js": "498b0c00b70f0d3da2cb817c4f18cc629df34ee5da372e0fb06ecf27820e84ff",
+    "src/lib/compute.js": "e71a41c348f9d3a96e6e3b0ce126d7fe31ac90e79aea99f34af2ff06ae46a93f",
+    "src/lib/orchestrator.js": "e28713f3fb9e898c37a19e0d278b13b5b909ae25756c280233b900c665e2cc56"
+  }
+}

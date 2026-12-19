@@ -1,0 +1,43 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {makeDb} from './helpers/d1shim.mjs';
+import {seedProject} from './helpers/seed.mjs';
+import {ensureFrozenProtocol} from '../src/lib/rigor.js';
+import {freezeBoundaryStudy,attachBoundaryHuman,queueBoundaryStudy,executeBoundaryTask,boundarySummary,boundaryReport,recordBoundaryPolicy,boundaryTaskDetail,assumedProfiles,profileInfo,contrastVerdict} from '../src/lib/human_boundary.js';
+test('registered H scenarios vary discrimination at fixed conditional acceptance anchor',()=>{
+ const p=assumedProfiles();
+ assert.equal(profileInfo(p.H1).H,null);
+ for(const [id,h] of [['H2',-.2],['H4',.3],['H5',.6]]){const x=profileInfo(p[id]);assert.ok(Math.abs(x.H-h)<1e-9);assert.ok(Math.abs((x.correct_accept+x.false_accept)/2-.6)<1e-9);}
+ assert.throws(()=>assumedProfiles({high_H:.99}));
+ assert.equal(contrastVerdict({n:2,lower:1,upper:1},{n:2,lower:0,upper:0},.05).status,'SUPPORTED');
+ assert.equal(contrastVerdict({n:2,lower:0,upper:0},{n:2,lower:1,upper:1},.05).status,'REFUTED');
+});
+test('frozen parallel arms run on actual engine, negative human results do not stop research, policy independent',async()=>{
+ const DB=makeDb(),id=await seedProject(DB,{candidates:2,reviewer:0,episodes:0}),env={DB};
+ const constraints=JSON.parse(DB.raw.prepare('SELECT constraints_json FROM project_config').get().constraints_json);
+ DB.raw.prepare('UPDATE definitions SET content_json=?').run(JSON.stringify({research_question:'boundary',constraints,design:{max_candidates:2},benchmark:{horizon:12},validation:{}}));
+ await ensureFrozenProtocol(env,id);
+ const {hash,spec}=await freezeBoundaryStudy(env,id,{blocks:32});
+ assert.equal(spec.grid_count,2);
+ assert.equal((await freezeBoundaryStudy(env,id,{blocks:32})).hash,hash);
+ const queued=await queueBoundaryStudy(env,id,hash);assert.equal(queued.waiting_human,true);assert.ok(queued.queued>0);
+ assert.equal((await queueBoundaryStudy(env,id,hash)).queued,0);
+ const runJobs=async()=>{const jobs=DB.raw.prepare("SELECT id,payload_json FROM jobs WHERE type='boundary_compute' AND status='queued'").all();for(const j of jobs){await executeBoundaryTask(env,id,JSON.parse(j.payload_json));DB.raw.prepare("UPDATE jobs SET status='done' WHERE id=?").run(j.id);}};
+ await runJobs();
+ let d=await boundarySummary(env,id,hash);assert.equal(d.status,'WAIT_HUMAN');assert.ok(d.progress.completed>0);assert.ok(d.progress.completed<d.progress.total);
+ const detail=await boundaryTaskDetail(env,id,hash,'cand_0','confirmation');assert.equal(detail.find(x=>x.arm==='reference').result.results.H1.ci.review_burden.mean,0);
+ const p=DB.raw.prepare('SELECT research_cycle,evidence_revision FROM projects').get(),now=new Date().toISOString();
+ DB.raw.prepare('INSERT INTO human_analysis_snapshots(id,project_id,research_cycle,evidence_revision,metadata_json,created_at) VALUES(?,?,?,?,?,?)').run('snap',id,p.research_cycle,p.evidence_revision,'{}',now);
+ const model={fit_status:'FITTED',analysis_snapshot_id:'snap',performance_status:'FAIL',deployment_eligible:false,correct_accept_rate:.55,false_accept_rate:.65,discrimination_delta:-.1,mean_delay:3,participant_accept_sd:.12,participants:33,n:990};
+ DB.raw.prepare('INSERT INTO reviewer_models(id,project_id,version,model_json,created_at,research_cycle,evidence_revision) VALUES(?,?,?,?,?,?,?)').run('m',id,1,JSON.stringify(model),now,p.research_cycle,p.evidence_revision);
+ await attachBoundaryHuman(env,id,hash);await queueBoundaryStudy(env,id,hash);await runJobs();
+ d=await boundarySummary(env,id,hash);assert.equal(d.status,'RESEARCH_ANALYSIS_COMPLETE');assert.equal(d.human.performance,'FAIL');assert.equal(d.human.model_id,'m');assert.equal(d.progress.completed,d.progress.total);assert.equal(d.profiles.find(x=>x.id==='H3').available,true);
+ const state=DB.raw.prepare('SELECT status,current_stage FROM projects').get();
+ const r=await boundaryReport(env,id,hash);assert.equal(r.kind,'FINAL_RESEARCH');assert.match(r.markdown,/FAIL/);
+ await assert.rejects(recordBoundaryPolicy(env,id,hash,{candidate_id:'cand_0',decision:'APPROVE',reviewer:'PI',rationale:'test'}),/prerequisites/);
+ await recordBoundaryPolicy(env,id,hash,{decision:'HOLD',reviewer:'PI',rationale:'negative model'});
+ assert.deepEqual(DB.raw.prepare('SELECT status,current_stage FROM projects').get(),state);
+ DB.raw.exec('UPDATE projects SET evidence_revision=evidence_revision+1');
+ assert.equal((await boundarySummary(env,id,hash)).source_scope_current,false);
+ assert.equal((await boundaryReport(env,id,hash)).kind,'FINAL_RESEARCH');
+});

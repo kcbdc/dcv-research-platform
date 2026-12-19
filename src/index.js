@@ -1,3 +1,4 @@
+import {freezeBoundaryStudy,attachBoundaryHuman,queueBoundaryStudy,boundarySummary,listBoundaryStudies,boundaryTaskDetail,recordBoundaryPolicy,boundaryReport} from './lib/human_boundary.js';
 import {researchOutcome} from './lib/research_outcome.js';
 import {freezeFinal,queueFinal,currentFinal} from './lib/research_final.js';
 import {freezeStoppingRule} from './lib/research_followup.js';
@@ -344,6 +345,20 @@ async function api(request,env,ctx=null){
     if(parts[3]==='external-validity' && parts.length===4 && method==='GET'){ return json(await assessExternalValidity(env,projectId)); }
     if(parts[3]==='external-validity' && parts[4]==='datasets' && method==='POST'){ try{return json(await registerExternalValidityDataset(env,projectId,await bodyJson(request)),201);}catch(e){return json({error:String(e.message||e)},400);} }
     if(parts[3]==='external-validity' && parts[4]==='evaluations' && method==='POST'){ try{return json(await recordExternalValidityEvaluation(env,projectId,await bodyJson(request)),201);}catch(e){return json({error:String(e.message||e)},400);} }
+    if(parts[3]==='human-boundary'){
+      try{
+        const hash=parts[4],action=parts[5];
+        if(!hash&&method==='GET')return json(await listBoundaryStudies(env,projectId));
+        if(hash==='freeze'&&method==='POST')return json(await freezeBoundaryStudy(env,projectId,await bodyJson(request)),201);
+        if(hash&&!action&&method==='GET')return json(await boundarySummary(env,projectId,hash));
+        if(hash&&action==='attach-human'&&method==='POST')return json(await attachBoundaryHuman(env,projectId,hash));
+        if(hash&&action==='run'&&method==='POST')return json(await queueBoundaryStudy(env,projectId,hash),202);
+        if(hash&&action==='policy'&&method==='POST')return json(await recordBoundaryPolicy(env,projectId,hash,await bodyJson(request)),201);
+        if(hash&&action==='report'&&method==='GET')return json(await boundaryReport(env,projectId,hash));
+        if(hash&&action==='detail'&&method==='GET'){const q=new URL(request.url).searchParams;return json(await boundaryTaskDetail(env,projectId,hash,q.get('candidate_id'),q.get('environment')));}
+        return json({error:'boundary_route_not_found'},404);
+      }catch(e){return json({error:String(e.message||e)},400);}
+    }
     if(parts[3]==='research-outcome' && method==='GET'){const p=await one(env.DB,'SELECT research_cycle,evidence_revision FROM projects WHERE id=?',[projectId]);return json(await researchOutcome(env,projectId,Number(p.research_cycle),Number(p.evidence_revision))||{status:'IN_PROGRESS'});}
     if(parts[3]==='reviewer-glmm-package' && method==='GET'){ return json(await buildReviewerGlmmPackage(env,projectId)); }
     if(parts[3]==='research-stopping' && method==='POST'){ return json(await freezeStoppingRule(env,projectId,await bodyJson(request)),201); }

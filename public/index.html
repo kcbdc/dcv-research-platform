@@ -7,8 +7,8 @@
   <title>DCV Research Platform</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css?v=0.10.16" />
-  <link rel="stylesheet" href="/lab.css?v=0.10.16">
+  <link rel="stylesheet" href="/style.css?v=0.10.18" />
+  <link rel="stylesheet" href="/lab.css?v=0.10.18">
 </head>
 <body>
   <div class="ambient-grid"></div>
@@ -124,6 +124,26 @@
     </section>
 
     <section class="glass-panel mt-3" id="researchDecisionSection"><h3>연구 판단 센터</h3><p>시스템 · 후보 · 연구명제 독립 판정 / 제약 민감도 / 독립 재현</p><button class="btn btn-outline-primary" id="researchDecisionLoad">현재 증거 분석</button><label class="ms-2">추가 실행 예산 <input id="researchRunBudget" type="number" min="1" step="1" value="100" style="width:90px"></label> <button class="btn btn-outline-secondary" id="researchFreezeBudget">종료 기준 동결</button><details class="mt-2"><summary>독립 계산 검증 프로토콜</summary><p>효과 기준·범위·반복 수를 사전 등록하세요. 동결 후 수정할 수 없습니다. 외적 타당성 검증과 별개입니다. adaptive_looks는 최초 blocks부터 증가하는 최대 5개 반복 시점입니다. P2의 유한 격자 대체 명제를 채택하려면 p2_definition=finite_grid_signed_interactions_v1 및 effects.P2_axes의 alpha, delay_d, authority_k별 방향·최소효과를 명시하세요. 기존 명제와 동일하지 않습니다. 원래 K* 명제의 이산 격자 검증은 p2_definition=kstar_grid_v1 및 effects.P2_axes의 alpha, delay_d 기준을 등록하세요. 신규 프로토콜은 경계 후보만 추가 반복하며 P3는 최초 blocks에서 평가합니다.</p><textarea id="researchConfirmSpec" class="form-control" rows="6" placeholder='JSON: {"blocks": ..., "effects": {...}, "bounds": {...}}'></textarea><button id="researchConfirmFreeze" class="btn btn-outline-secondary mt-2">프로토콜 동결</button> <button id="researchConfirmRun" class="btn btn-outline-primary mt-2">독립 계산 예약</button></details><div id="researchDecisionSummary" class="mt-2"></div><pre id="researchDecisionOutput" class="mt-3 text-wrap" aria-live="polite"></pre></section>
+<section class="glass-panel mt-3" id="humanBoundarySection">
+<h3>인간 판별력과 위임 경계 연구</h3>
+<p>연구 등록 → 가정 기반 계산 · 인간 행동모형 → 통합 분석 → 연구보고서 / 별도 정책 심사</p>
+<div class="row g-2 mb-3">
+<div class="col-md-3"><label for="hbBlocks">조건별 반복</label><input id="hbBlocks" type="number" min="32" max="2048" value="256" class="form-control"></div>
+<div class="col-md-3"><label for="hbGain">최소 영역 차이 (%p)</label><input id="hbGain" type="number" min="0" max="100" value="5" class="form-control"></div>
+<div class="col-md-3"><label for="hbAnchor">조건부 평균 수용률 (%)</label><input id="hbAnchor" type="number" value="60" class="form-control"></div>
+<div class="col-md-3"><label for="hbInverse">역판별 H (%p)</label><input id="hbInverse" type="number" value="-20" class="form-control"></div>
+<div class="col-md-3"><label for="hbMedium">중간 H (%p)</label><input id="hbMedium" type="number" value="30" class="form-control"></div>
+<div class="col-md-3"><label for="hbHigh">높은 H (%p)</label><input id="hbHigh" type="number" value="60" class="form-control"></div>
+<div class="col-md-3"><label for="hbFatigue">피로 판별력 감쇠 (%)</label><input id="hbFatigue" type="number" value="50" class="form-control"></div>
+<div class="col-md-3"><label for="hbSupport">지원 개선 가정 (%)</label><input id="hbSupport" type="number" value="15" class="form-control"></div>
+</div>
+<div class="d-flex flex-wrap gap-2"><button id="hbFreeze" class="btn-future">연구 등록</button><button id="hbList" class="btn btn-outline-info">등록 연구 조회</button><button id="hbAttach" class="btn btn-outline-info">실제 인간모형 연결</button><button id="hbRun" class="btn-future">계산 실행 / 재요청</button><button id="hbRefresh" class="btn btn-outline-info">결과 갱신</button><button id="hbReport" class="btn btn-outline-info">연구보고서 다운로드</button></div>
+<label for="hbStudy" class="mt-3">연구 스냅샷</label><select id="hbStudy" class="form-select"><option value="">등록 연구 조회</option></select>
+<div id="hbStatus" role="status" class="small mt-2"></div><div id="hbResults" class="table-responsive mt-2"></div>
+<h5 class="mt-3">별도 정책적 판단</h5><p class="small">연구 결과와 분리해 기록합니다. APPROVE는 실제 인간 성능·독립 결과 검증·과학적 승인 등 별도 요건 필요.</p>
+<div class="row g-2"><div class="col-md-3"><label for="hbCandidate">후보</label><select id="hbCandidate" class="form-select"><option value="">전체</option></select></div><div class="col-md-3"><label for="hbDecision">결정</label><select id="hbDecision" class="form-select"><option>HOLD</option><option>REJECT</option><option>APPROVE</option></select></div><div class="col-md-3"><label for="hbReviewer">심사자</label><input id="hbReviewer" class="form-control"></div><div class="col-md-3"><label for="hbRationale">근거</label><input id="hbRationale" class="form-control"></div></div><button id="hbPolicy" class="btn btn-outline-warning mt-2">정책 심사 기록</button>
+</section>
+
     <section class="glass-panel mt-3 d-none" id="detailPanel">
       <div class="panel-head flex-wrap gap-2"><div><span class="panel-icon"><i class="bi bi-diagram-3"></i></span><b id="detailTitle">프로젝트 상세</b><small id="detailSub">CDRS execution detail</small></div><div class="detail-actions"><button class="btn-ghost" id="runBtn"><i class="bi bi-play-fill"></i> 자동 진행 1회</button><button class="btn-ghost d-none" id="scientificSignoffBtn"><i class="bi bi-person-check"></i> 학술 승인</button><button class="btn-ghost" id="redesignBtn">τ·d 재설계</button><button class="btn-ghost" id="balancedRedesignBtn"><i class="bi bi-grid-3x3-gap"></i> 직교 균형설계</button><button class="btn-future" id="reportBtn"><i class="bi bi-file-text"></i> 보고서</button></div></div>
       <div id="pipeline" class="detail-pipeline"></div>
@@ -150,9 +170,9 @@
   <div class="modal fade" id="tokenModal" tabindex="-1"><div class="modal-dialog modal-dialog-centered"><div class="modal-content future-modal"><div class="modal-header"><h5 class="modal-title">관리 토큰</h5><button class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><div class="modal-body"><input id="tokenInput" class="form-control" type="password" placeholder="ADMIN_TOKEN"><small class="text-secondary">토큰은 이 브라우저의 sessionStorage에만 저장됩니다.</small></div><div class="modal-footer"><button id="saveTokenBtn" class="btn-future">저장</button></div></div></div></div>
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"></script>
-  <script type="module" src="/app.js?v=0.10.16"></script>
-  <script type="module" src="/thesis.js?v=0.10.16"></script>
+  <script type="module" src="/app.js?v=0.10.18"></script>
+  <script type="module" src="/thesis.js?v=0.10.18"></script>
   <script type="module" src="/redesign.js?v=0.8.0"></script>
-  <script type="module" src="/lab.js?v=0.10.16"></script>
+  <script type="module" src="/lab.js?v=0.10.18"></script>
 </body>
 </html>

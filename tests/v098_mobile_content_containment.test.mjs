@@ -1,3 +1,4 @@
+import {APP_VERSION} from '../src/lib/util.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,6 +18,6 @@ test('v0.10.0 long status and funnel text cannot widen viewport',()=>{
 });
 
 test('v0.10.0 cache-busts responsive assets',()=>{
-  assert.match(html,/style\.css\?v=0\.10\.16/);
-  assert.match(html,/lab\.css\?v=0\.10\.16/);
+  assert.ok(html.includes('/style.css?v='+APP_VERSION));
+  assert.ok(html.includes('/lab.css?v='+APP_VERSION));
 });

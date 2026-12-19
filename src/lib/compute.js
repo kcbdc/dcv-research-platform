@@ -115,6 +115,11 @@ function reviewerDecision(rng,aiStop,shouldStop,confidence,reviewer,delayBase,de
   const base=Math.max(0,Number(delayBase||0))+Math.max(0,Number(reviewer?.mean_delay||0))/86400;
   return {finalStop,delay:Math.max(0,base*delayMult*(.85+.3*rng())),falseAccept,correctOverride};
 }
+function fatiguedReviewer(reviewer,progress){
+  const decay=clamp(Number(reviewer.fatigue.accuracy_decay||0)*progress,0,1);
+  const adjust=r=>{const ca=1-Number(r.unnecessary_override_rate??reviewer.unnecessary_override_rate),wa=1-Number(r.correct_override_rate??reviewer.correct_override_rate),a=ca+(0.5-ca)*decay,b=wa+(0.5-wa)*decay;return {...r,unnecessary_override_rate:1-a,correct_override_rate:1-b,false_accept_rate:b};};
+  return {...adjust(reviewer),by_confidence:(reviewer.by_confidence||[]).map(adjust),mean_delay:Number(reviewer.mean_delay||0)*(1+Number(reviewer.fatigue.delay_growth||0)*progress)+Number(reviewer.fatigue.extra_delay_seconds||0)*progress};
+}
 const BASE_LOSS_WEIGHTS=lossPolicy().weights;
 function simulateEpisode(c,constraints,rng,scenario,reviewer,config,reviewRng=mulberry32(20261002)){
   const weights=config.loss_policy?.weights||BASE_LOSS_WEIGHTS;
@@ -149,17 +154,19 @@ function simulateEpisode(c,constraints,rng,scenario,reviewer,config,reviewRng=mu
     let needsReview=K===0 || K===1 || safeMode>0;
     if(K===2) needsReview=needsReview || confidence<Number(config.k2_confidence||.84);
     if(K>=3) needsReview=needsReview || confidence<Number(config.k3_confidence||.67);
+    if(config.human_boundary_mode===true && reviewer?.no_human===true)needsReview=false;
     let finalStop=aiStop, decisionDelay=Number(config.autonomous_delay_days??.02);
     if(needsReview){
       reviewN++;
-      const hr=reviewerDecision(reviewRng,aiStop,shouldStop,confidence,reviewer,c.delay_d,scenario.delay_multiplier,config.audit_participant_effect===true?participantEffect:0);
+      const activeReviewer=config.human_boundary_mode===true&&reviewer?.fatigue?fatiguedReviewer(reviewer,t/Math.max(1,horizon-1)):reviewer;
+      const hr=reviewerDecision(reviewRng,aiStop,shouldStop,confidence,activeReviewer,c.delay_d,scenario.delay_multiplier,config.audit_participant_effect===true?participantEffect:0);
       finalStop=hr.finalStop; decisionDelay=hr.delay;
     }
     if(queueMode){
       while(approvalQueue.length&&approvalQueue[0].at<=t) inForce=approvalQueue.shift().stop;
       if(!needsReview) inForce=aiStop;                                        // 자동집행은 즉시 적용
       else {
-        const lag=Math.max(0,Math.round(Number(c.delay_d||0)*Number(scenario.delay_multiplier||1)));
+        const lag=Math.max(0,Math.round(config.human_boundary_mode===true?decisionDelay:Number(c.delay_d||0)*Number(scenario.delay_multiplier||1)));
         if(lag===0) inForce=finalStop; else approvalQueue.push({at:t+lag,stop:finalStop});   // 대기 결정은 폐기되지 않고 도착 시 낡은 상태 그대로 집행(stale approval)
       }
       finalStop=inForce;                                                      // 이후 FP/FN/손실은 '실제 집행된' 결정으로 평가
@@ -578,4 +585,5 @@ export async function computeRegretTable(env,projectId,preloadedRuns=null){
 }
 
 // Pure helpers exposed only for deterministic unit tests; production orchestration uses the exported CDRS functions above.
+export {simulateEpisode,configFrom,loadScenarios};
 export const __test = { loadScenarios,replicationHoldoutScenarios,orthogonalBalancedDesign,designAudit,simulateEpisode,confidenceFor,configFrom,applyNoninferiority,finalizeAgg, emptyAgg, mergeAgg, estimatorStep, empiricalChannel, calibrationUncertaintyScenarios, lossProxyScenarios };

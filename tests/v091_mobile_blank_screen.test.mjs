@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {APP_VERSION} from '../src/lib/util.js';
 
 const root=new URL('../',import.meta.url);
 const index=await readFile(new URL('public/index.html',root),'utf8');
@@ -24,5 +25,5 @@ test('mobile navbar uses bounded grid and hides refresh to prevent horizontal ov
 });
 
 test('current cache buster is applied to all public UI assets',()=>{
-  for(const p of ['/style.css?v=0.10.16','/lab.css?v=0.10.16','/app.js?v=0.10.16','/thesis.js?v=0.10.16']) assert.ok(index.includes(p),p);
+  for(const asset of ['/style.css','/lab.css','/app.js','/thesis.js','/lab.js']) { const p=asset+'?v='+APP_VERSION; assert.ok(index.includes(p),p); }
 });

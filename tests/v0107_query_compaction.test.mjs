@@ -7,7 +7,7 @@ import {buildThesisData} from '../src/lib/thesis.js';
 import {approvalGates} from '../src/lib/evidence.js';
 
 const read=p=>fs.readFileSync(new URL(p,import.meta.url),'utf8');
-const reviewerSrc=read('../src/lib/reviewer.js');
+const reviewerSrc=read('../src/lib/human_analysis.js');
 const humanSrc=read('../src/lib/human_trials.js');
 const thesisSrc=read('../src/lib/thesis.js');
 const orchSrc=read('../src/lib/orchestrator.js');

@@ -1,3 +1,4 @@
+import {finishResearchOutcome} from './research_outcome.js';
 import {executeFinal} from './research_final.js';
 import { claimJobs, finishJob, enqueue, enqueueOnce, enqueueMany, pruneJobs, wakeDueJobs, all, one, run, audit, latestReviewerFit } from './db.js';
 import { ensureFrozenProtocol } from './rigor.js';
@@ -178,7 +179,7 @@ export async function advanceProject(env,projectId){
     if(!model){
       if((p.reviewer_last_observed_at??'')===p.reviewer_hold_marker){
         const fit=await latestReviewerFit(env,projectId);
-        if(fit?.action==='reviewer.fit.fail')return {stage:'human_review',decision:'FAIL',reason:'human_discrimination_acceptance_not_met'};
+        if(fit?.action==='reviewer.fit.fail'){await run(env.DB,'UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?',[projectId]);p.reviewer_hold_marker=null;await enqueueOnce(env,projectId,'fit_reviewer',{},60);return {stage:'human_review',reason:'legacy_fail_refit'};}
         if(!fit||fit?.detail_json?.includes('human_sample_or_interval_incomplete'))return {stage:'human_review',waiting:'no_new_reviewer_observations'};
         await run(env.DB,`UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?`,[projectId]);p.reviewer_hold_marker=null;
       }
@@ -265,7 +266,7 @@ export async function advanceProject(env,projectId){
   }
   const unfinished=await jobExists(env,projectId,'compute_candidate','exploration')||await jobExists(env,projectId,'compute_candidate','refinement')||await jobExists(env,projectId,'compute_candidate','confirmation');
   if(unfinished){ await setStage(env,p,'compute'); return {stage:'cdrs_boundary_search',active,queued:1,total}; }
-  if(feasible===0){ await setStage(env,p,'compute'); return {stage:'hold',reason:'no_statistically_confirmed_feasible_candidates'}; }
+  if(feasible===0){const outcome=await finishResearchOutcome(env,projectId,cycle,rev,{reason:'no_statistically_confirmed_feasible_candidates'});return {stage:'research_analysis_complete',outcome};}
 
   // 이전: simulation_runs 를 phase 별로 3번, validations 를 3번 — 모두 project_id 인덱스가 없어 전체 스캔.
   // 이후: 커버링 인덱스로 GROUP BY 1회씩.
@@ -300,12 +301,12 @@ export async function advanceProject(env,projectId){
   // Powered BIS/ECB evidence is additive (matrix/funnel only) and never blocks the gates below.
   if(await sweepDueDurable(env,projectId,'external',SWEEP_MS(env))){try{await enqueueExternalValidation(env,projectId);}catch(_){}}
 
-  const valAgg=await all(env.DB,`SELECT v.validation_type t,v.status s,COUNT(*) c,COUNT(DISTINCT v.candidate_id) d FROM validations v LEFT JOIN design_candidates dc ON dc.id=v.candidate_id WHERE v.project_id=? AND dc.research_cycle=? AND v.validation_type IN ('robust','human_recompute','human_screen') AND v.evidence_revision=? GROUP BY v.validation_type,v.status`,[projectId,cycle,rev]);
-  const robustRows=valAgg.filter(v=>v.t==='robust').reduce((a,v)=>a+Number(v.c||0),0);
+  const valAgg=await all(env.DB,`SELECT v.validation_type t,v.status s,COUNT(*) c,COUNT(DISTINCT v.candidate_id) d FROM validations v LEFT JOIN design_candidates dc ON dc.id=v.candidate_id WHERE v.project_id=? AND dc.research_cycle=? AND v.validation_type IN ('robust','human_recompute','human_screen') AND v.evidence_revision=? AND NOT EXISTS(SELECT 1 FROM validations x WHERE x.project_id=v.project_id AND x.candidate_id=v.candidate_id AND x.validation_type=v.validation_type AND x.evidence_revision=v.evidence_revision AND (x.created_at>v.created_at OR (x.created_at=v.created_at AND x.id>v.id))) GROUP BY v.validation_type,v.status`,[projectId,cycle,rev]);
+  const robustRows=valAgg.filter(v=>v.t==='robust').reduce((a,v)=>a+Number(v.d||0),0);
   const robustConfirmed=Number(valAgg.find(v=>v.t==='robust'&&v.s==='CONFIRM')?.d||0);
-  const humanRows=valAgg.filter(v=>v.t==='human_recompute').reduce((a,v)=>a+Number(v.c||0),0);
+  const humanRows=valAgg.filter(v=>v.t==='human_recompute').reduce((a,v)=>a+Number(v.d||0),0);
   // Matrix-only Human verdicts for Synthetic-confirmed candidates that are not robust-confirmed (never used for approval).
-  const humanScreenRows=valAgg.filter(v=>v.t==='human_screen').reduce((a,v)=>a+Number(v.c||0),0);
+  const humanScreenRows=valAgg.filter(v=>v.t==='human_screen').reduce((a,v)=>a+Number(v.d||0),0);
   // Every confirmed_feasible candidate gets a human-reviewer recompute so the Matrix Human column is populated.
   const humanTargets=Math.max(feasible,robustConfirmed);
   if(robustRows<total){
@@ -341,6 +342,8 @@ export async function advanceProject(env,projectId){
     return {stage:'recompute_finalize'};
   }
 
+  const outcome=await finishResearchOutcome(env,projectId,cycle,rev);
+  if(outcome?.deployment_eligibility==='NOT_ESTABLISHED')return {stage:'research_analysis_complete',outcome};
   const approval=await one(env.DB,`SELECT id FROM approvals WHERE project_id=? AND research_cycle=? AND evidence_revision=? AND stale_at IS NULL ORDER BY created_at DESC LIMIT 1`,[projectId,cycle,rev]);
   if(!approval){
     if(!(await jobExists(env,projectId,'approve_project'))) await enqueue(env,projectId,'approve_project',{},90);
@@ -348,13 +351,14 @@ export async function advanceProject(env,projectId){
     return {stage:'approve'};
   }
 
-  const report=await one(env.DB,`SELECT id FROM reports WHERE project_id=? AND research_cycle=? AND evidence_revision=? AND stale_at IS NULL ORDER BY created_at DESC LIMIT 1`,[projectId,cycle,rev]);
+  const report=await one(env.DB,`SELECT id FROM reports WHERE project_id=? AND research_cycle=? AND evidence_revision=? AND stale_at IS NULL AND created_at>=COALESCE((SELECT MAX(created_at) FROM approvals WHERE project_id=? AND research_cycle=? AND evidence_revision=? AND stale_at IS NULL),'') ORDER BY created_at DESC LIMIT 1`,[projectId,cycle,rev,projectId,cycle,rev]);
   if(!report){
     if(!(await jobExists(env,projectId,'generate_report'))) await enqueue(env,projectId,'generate_report',{},95);
     await setStage(env,p,'report');
     return {stage:'report'};
   }
-  await run(env.DB,`UPDATE projects SET approval_stale=0,revalidation_from=NULL WHERE id=?`,[projectId]);
+  const signed=await one(env.DB,`SELECT id FROM approvals WHERE project_id=? AND research_cycle=? AND evidence_revision=? AND decision='SCIENTIFICALLY_APPROVED' AND stale_at IS NULL LIMIT 1`,[projectId,cycle,rev]);
+  if(signed)await run(env.DB,`UPDATE projects SET status='complete',current_stage='complete',approval_stale=0,revalidation_from=NULL WHERE id=? AND research_cycle=? AND evidence_revision=?`,[projectId,cycle,rev]);
   return {stage:'complete',gates:await approvalGates(env,projectId)};
 }
 
@@ -402,7 +406,7 @@ async function execute(env,job){
 export async function processJobs(env){
   if(env.COMPUTE_EXECUTOR==='github-actions'&&env.EXTERNAL_RUNTIME!=='github-actions')return [{status:'waiting_for_github_actions'}];
   const jobs=await claimJobs(env,1); const results=[];
-  for(const job of jobs){ env.RUNNER_JOB_OBSERVER?.(job.type,'job_started');try{ const out=await execute(env,job); await finishJob(env,job);env.RUNNER_JOB_OBSERVER?.(job.type,'job_completed'); results.push({id:job.id,type:job.type,ok:true,out}); } catch(e){
+  for(const job of jobs){ env.RUNNER_JOB_OBSERVER?.(job.type,'job_started');try{ const out=await execute(env,job); if(out?.skipped==='superseded_evidence_revision'){await run(env.DB,"UPDATE jobs SET status='superseded',locked_at=NULL,last_error='superseded_by_evidence_revision',updated_at=? WHERE id=? AND status='running' AND attempts=? AND locked_at=?",[nowIso(),job.id,job.attempts,job.locked_at]);}else await finishJob(env,job);env.RUNNER_JOB_OBSERVER?.(job.type,'job_completed'); results.push({id:job.id,type:job.type,ok:true,out}); } catch(e){
     if((e.code==='D1_RATE_LIMITED'||e.code==='D1_DAILY_LIMIT')&&env.DB.withControl){
       // Rate limiting is transient. Never call finishJob (which spends failure attempts).
       // Try to return the claimed job to the queue using the cleanup reserve. If D1 is
@@ -490,7 +494,10 @@ export async function scheduleAll(env,{process=true}={}){
     WHERE p.auto_run=1
     AND EXISTS(SELECT 1 FROM definitions d WHERE d.project_id=p.id)
     AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.project_id=p.id AND r.research_cycle=p.research_cycle AND r.evidence_revision=p.evidence_revision AND r.stale_at IS NULL
-      AND r.created_at>=COALESCE(cs.latest_simulation_at,r.created_at))
+      AND r.created_at>=COALESCE(cs.latest_simulation_at,r.created_at)
+      AND r.created_at>=COALESCE((SELECT MAX(created_at) FROM research_outcomes ro WHERE ro.project_id=p.id AND ro.research_cycle=p.research_cycle AND ro.evidence_revision=p.evidence_revision),r.created_at)
+      AND r.created_at>=COALESCE((SELECT MAX(created_at) FROM reviewer_models m WHERE m.project_id=p.id AND m.research_cycle=p.research_cycle AND m.evidence_revision=p.evidence_revision),r.created_at)
+      AND r.created_at>=COALESCE((SELECT MAX(created_at) FROM approvals a WHERE a.project_id=p.id AND a.research_cycle=p.research_cycle AND a.evidence_revision=p.evidence_revision AND a.stale_at IS NULL),r.created_at))
     AND (NOT EXISTS(SELECT 1 FROM jobs h WHERE h.project_id=p.id AND h.status IN ('queued','running')
       AND h.type IN ('compute_candidate','validate_project','recompute_project','finalize_recompute'))
       -- v0.10.14: a permanently non-empty compute queue starved the report (stuck at an old cycle for weeks).

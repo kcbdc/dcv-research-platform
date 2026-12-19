@@ -39,7 +39,7 @@ test('failed compute under a legacy protocol starts one fresh cycle instead of r
   const proj=DB.raw.prepare('SELECT research_cycle,evidence_revision FROM projects WHERE id=?').get(id);
   assert.equal(proj.research_cycle,2);
   assert.ok(proj.evidence_revision>=1);
-  assert.equal(DB.raw.prepare("SELECT status FROM jobs WHERE id='legacy_compute'").get().status,'failed');
+  assert.equal(DB.raw.prepare("SELECT status FROM jobs WHERE id='legacy_compute'").get().status,'superseded');
   assert.ok(DB.raw.prepare("SELECT COUNT(*) n FROM jobs WHERE project_id=? AND type='define_project' AND status='queued'").get(id).n>=1);
 });
 

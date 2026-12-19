@@ -1,3 +1,4 @@
+import {researchOutcome} from './research_outcome.js';
 import {researchDashboard} from './research_decision.js';
 import { one, run, audit } from './db.js';
 import { aiJson } from './ai.js';
@@ -157,7 +158,7 @@ function factsForNarrative(t) {
 function fallbackNarrative(t) {
   const c = t.candidates, b = t.selected, rv = t.reviewer, top = [...c.estimators].sort((a, x) => (x.share ?? 0) - (a.share ?? 0))[0];
   const decision = t.approval?.decision || '미확정';
-  const abstract = `본 보고서는 ${cleanTex(t.project.name)}에 대한 CDRS 실행 결과를 요약한다. 설계 후보 ${c.total}개 중 ${c.by_class.confirmed || 0}개(${pct(c.total ? (c.by_class.confirmed || 0) / c.total : 0)})가 모든 제약을 통과해 위임 가능으로 확인되었고, 최종 판정은 ${decision}(Evidence Level ${t.approval?.evidence_level ?? '-'})이다.${b ? ` 선택된 설계는 추정기 ${estName(b.estimator)}, σ=${b.sigma}, α=${b.alpha}, K=${b.K}, d=${b.d}이며 Minimax Regret은 ${f(b.max_regret, 4)}이다.` : ''}${rv.n ? ` 인간 검토자 ${rv.n}건(참가자 ${rv.participants}명)에서 적정 의존율은 ${pct(rv.arr.p)}로 추정되었다.` : ''}`;
+  const abstract = `본 보고서는 ${cleanTex(t.project.name)}에 대한 CDRS 실행 결과를 요약한다. 설계 후보 ${c.total}개 중 ${c.by_class.confirmed || 0}개(${pct(c.total ? (c.by_class.confirmed || 0) / c.total : 0)})가 기초 계산상 확증 후보로 분류되었고, 별도 승인 판정은 ${decision}(Evidence Level ${t.approval?.evidence_level ?? '-'})이다.${b ? ` 선택된 설계는 추정기 ${estName(b.estimator)}, σ=${b.sigma}, α=${b.alpha}, K=${b.K}, d=${b.d}이며 Minimax Regret은 ${f(b.max_regret, 4)}이다.` : ''}${rv.n ? ` 인간 검토자 ${rv.n}건(참가자 ${rv.participants}명)에서 적정 의존율은 ${pct(rv.arr.p)}로 추정되었다.` : ''}`;
   const discussion = [
     top?.share > 0 ? `추정기별로는 ${estName(top.estimator)}의 위임 가능 비율이 ${pct(top.share)}로 가장 높았다(표 6). 다만 후보 수가 추정기마다 제한적이므로 신뢰구간의 폭을 함께 고려해야 한다.` : '',
     `현재 τ 수준은 ${[...new Set(c.list.map(x=>x.tau))].join(', ')}, d 수준은 ${[...new Set(c.list.map(x=>x.d))].join(', ')}이다. 한 수준뿐이면 해당 지연의 효과와 상호작용은 식별할 수 없다. K0/K1은 정의상 전량 검토이므로 B 상한이 1 미만일 때의 탈락은 실증 발견이 아니다. 추정기별 주변 비율은 신뢰도 정의와 base 공변량 차이에 조건부이며, 동일 환경의 신뢰도 절제 결과와 교정오차를 함께 확인해야 한다.`,
@@ -274,14 +275,21 @@ export async function generateReport(env, projectId) {
   // Re-read only the mutable scope markers after narrative generation; name is already in thesis snapshot.
   const proj=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]);
   const snapshotCycle=Number(t.project.research_cycle||1),snapshotRevision=Number(t.project.evidence_revision||0);
+  const outcome=await researchOutcome(env,projectId,snapshotCycle,snapshotRevision);
+  const model=t.reviewer.model_current?t.reviewer.model:null;
+  const reportKind=outcome?'FINAL_RESEARCH':'INTERIM_RESEARCH';
+  md+=`\n\n## 연구 완료와 제도 도입 적합성의 구분\n\n- 보고서 유형: ${reportKind}\n- 내부 연구 분석: ${outcome?.status||'IN_PROGRESS'}\n- 인간 모형 적합: ${model?.fit_status||'미확정'}\n- 인간 판별력 기준: ${model?.performance_status||'미확정'}\n- 인간 분석 스냅샷: ${t.reviewer.analysis_snapshot_id||'미확정'}\n- 제도 도입 적합성: ${outcome?.deployment_eligibility||'NOT_ESTABLISHED'}\n- 음성/미결정 결과도 연구 결과로 기록하며 계산 완료는 제도 도입 승인이나 외적 타당성 입증이 아닙니다. BIS/ECB external은 공식 통계 기반 시뮬레이션이며 실제 지급결제 결과의 외부 검증과 구별합니다.\n`;
+  if(model?.sensitivity)md+=`\n- 품질 플래그 제외 민감도(탐색적): 주분석 ${model.n}건, 판별력 ${f(model.discrimination_delta,4)} / 플래그 포함 ${model.sensitivity.inclusive.n}건, 판별력 ${f(model.sensitivity.inclusive.discrimination_delta,4)}. 승인 기준은 변경하지 않았습니다.\n`;
+  if(model?.deployment_eligible===false)md+='\n인간 판별력 최소 효과를 입증하지 못했습니다. 실제 행동모형을 활용한 재계산은 탐색적 위험 분석이며 승인 근거로 사용할 수 없습니다.\n';
+  if(outcome)md+=`\n- 연구 종료 사유: ${outcome.reason||'등록된 내부 분석 완료'}\n- 검증 판정: ${JSON.stringify(outcome.validation_counts)}\n`;
+
   const scopeChanged=Number(proj?.research_cycle||1)!==snapshotCycle||Number(proj?.evidence_revision||0)!==snapshotRevision;
-  await run(env.DB, `INSERT INTO reports(id,project_id,kind,title,content_markdown,data_json,created_at,research_cycle,evidence_revision) VALUES(?,?,?,?,?,?,?,?,?)`, [id, projectId, 'paper_summary', `${t.project?.name || 'DCV'} 연구결과`, md, JSON.stringify({ ai_meta: ai._ai, narrative: merged, checklist: checklist(t), figures: figureCatalog(t), summary: { decision: t.approval?.decision, candidates: t.candidates.total, confirmed: t.candidates.by_class.confirmed, reviewer_n: t.reviewer.n } }), nowIso(),snapshotCycle,snapshotRevision]);
+  await run(env.DB, `INSERT INTO reports(id,project_id,kind,title,content_markdown,data_json,created_at,research_cycle,evidence_revision) VALUES(?,?,?,?,?,?,?,?,?)`, [id, projectId, 'paper_summary', `${t.project?.name || 'DCV'} 연구결과`, md, JSON.stringify({ ai_meta: ai._ai, narrative: merged, checklist: checklist(t), figures: figureCatalog(t), research_report_kind:reportKind,research_outcome:outcome, summary: { decision: t.approval?.decision, candidates: t.candidates.total, confirmed: t.candidates.by_class.confirmed, reviewer_n: t.reviewer.n } }), nowIso(),snapshotCycle,snapshotRevision]);
   if(scopeChanged){await run(env.DB,`UPDATE reports SET stale_at=? WHERE id=?`,[nowIso(),id]);return {id,draft:true,stale:true,content_markdown:md,markdown:md};}
-  const incomplete=(t.candidates.by_class.unevaluated||0)>0 || !t.candidates.total || !['COMPUTATIONALLY_CONFIRMED','SCIENTIFICALLY_APPROVED'].includes(t.approval?.decision);
-  const signed=await one(env.DB, `SELECT id FROM approvals WHERE project_id=? AND research_cycle=? AND evidence_revision=? AND stale_at IS NULL AND decision='SCIENTIFICALLY_APPROVED' ORDER BY created_at DESC LIMIT 1`, [projectId,Number(proj?.research_cycle||1),Number(proj?.evidence_revision||0)]);
-  await run(env.DB, `UPDATE projects SET current_stage=?,status=?,updated_at=? WHERE id=?`, [incomplete?'compute':signed?'complete':'scientific_review',incomplete?'running':signed?'complete':'report_ready',nowIso(), projectId]);
+  const incomplete=!outcome&&!['COMPUTATIONALLY_CONFIRMED','SCIENTIFICALLY_APPROVED'].includes(t.approval?.decision);
+  // Reporting is read-only with respect to research/approval lifecycle.
   await audit(env, projectId, 'agent', 'report.generated', 'report', id, { approval: t.approval?.decision, ai: ai._ai });
-  return { id, draft:incomplete, markdown: md, content_markdown: md, thesis: t, ai };
+  return { id, draft:incomplete, research_report_kind:reportKind, research_outcome:outcome, markdown: md, content_markdown: md, thesis: t, ai };
 }
 
 function rvLimit(t) {

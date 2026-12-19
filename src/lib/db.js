@@ -108,10 +108,10 @@ export async function enqueueMany(env, projectId, type, payloads=[], priority=10
   const inserts=[];
   for(let offset=0;offset<payloads.length;offset+=100){const rows=payloads.slice(offset,offset+100).map((pl,i)=>({id:ids[offset+i],payload:pl,phase:pl?.phase??null}));
     inserts.push(env.DB.prepare(`INSERT INTO jobs(id,project_id,type,status,priority,payload_json,phase,run_after,created_at,updated_at)
-      SELECT json_extract(value,'$.id'),?,?,'queued',?,json_extract(value,'$.payload'),json_extract(value,'$.phase'),?,?,? FROM json_each(?)`).bind(projectId,type,priority,now,now,now,JSON.stringify(rows)));}
-  await env.DB.batch(inserts);
+      SELECT json_extract(value,'$.id'),?,?,'queued',?,json_extract(value,'$.payload'),json_extract(value,'$.phase'),?,?,? FROM json_each(?) AS incoming WHERE NOT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=? AND j.type=? AND j.status IN ('queued','running') AND j.payload_json=json_extract(incoming.value,'$.payload'))`).bind(projectId,type,priority,now,now,now,JSON.stringify(rows),projectId,type));}
+  const results=await env.DB.batch(inserts);
   await sendWake(env, ids.map(id=>({ job_id:id, project_id:projectId, type })));
-  return ids.length;
+  return results.reduce((n,r)=>n+Number(r.meta?.changes||0),0);
 }
 
 export async function claimJobs(env, limit=4) {

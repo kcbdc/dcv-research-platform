@@ -11,7 +11,7 @@ import { registerEvidence } from './evidence.js';
 
 export const poolKey=(cycle,hash)=>`${Number(cycle)}|${String(hash)}`;
 
-export function selectPoolParticipants(trialRows,sessionRows,{cycle,mainRequired=30,attentionRequired=3}={}){
+export function selectPoolParticipants(trialRows,sessionRows,{cycle,mainRequired=30,attentionRequired=3,includeFlagged=false}={}){
   const subj=new Map((sessionRows||[]).map(s=>[poolKey(s.research_cycle,s.participant_hash),s.subject_hash||null]));
   const stats={current_completed:0,prior_candidates:0,prior_included:0,prior_excluded_incomplete:0,prior_excluded_flagged:0,prior_excluded_protocol_mismatch:0,prior_excluded_identity_unverified:0,deduped_same_subject:0,cycles_pooled:[]};
   const eligible=[];
@@ -20,7 +20,7 @@ export function selectPoolParticipants(trialRows,sessionRows,{cycle,mainRequired
     if(prior)stats.prior_candidates++;
     const complete=Number(r.main_n||0)>=mainRequired&&Number(r.attention_n||0)>=attentionRequired;
     if(!complete){if(prior)stats.prior_excluded_incomplete++;continue;}
-    if(Number(r.excluded||0)===1){if(prior)stats.prior_excluded_flagged++;continue;}
+    if(!includeFlagged&&Number(r.excluded||0)===1){if(prior)stats.prior_excluded_flagged++;continue;}
     if(prior&&Number(r.hash_ok||0)!==1){stats.prior_excluded_protocol_mismatch++;continue;}
     // A stable cross-cycle subject identifier is required to establish independent persons.
     if(prior&&!subj.get(poolKey(rc,r.participant_hash))){stats.prior_excluded_identity_unverified++;continue;}
@@ -38,7 +38,7 @@ export function selectPoolParticipants(trialRows,sessionRows,{cycle,mainRequired
   return {included,stats};
 }
 
-export async function selectPoolForCycle(env,projectId,{protocol='main_v2',cycle,hash,mainRequired=30,attentionRequired=3}){
+export async function selectPoolForCycle(env,projectId,{protocol='main_v2',cycle,hash,mainRequired=30,attentionRequired=3,includeFlagged=false}){
   const trials=await all(env.DB,`SELECT rt.participant_hash,rt.research_cycle,
       SUM(CASE WHEN rt.trial_phase='main' AND rt.status='done' THEN 1 ELSE 0 END) main_n,
       SUM(CASE WHEN rt.trial_phase='attention' AND rt.status='done' THEN 1 ELSE 0 END) attention_n,
@@ -48,7 +48,7 @@ export async function selectPoolForCycle(env,projectId,{protocol='main_v2',cycle
     WHERE rt.project_id=? AND rt.protocol_version=? AND rt.research_cycle<=? AND NULLIF(rt.participant_hash,'anonymous') IS NOT NULL
     GROUP BY rt.participant_hash,rt.research_cycle`,[hash,projectId,protocol,cycle]);
   const sessions=await all(env.DB,`SELECT participant_hash,research_cycle,subject_hash FROM reviewer_sessions WHERE project_id=? AND protocol_version=? AND research_cycle<=?`,[projectId,protocol,cycle]);
-  return selectPoolParticipants(trials,sessions,{cycle,mainRequired,attentionRequired});
+  return selectPoolParticipants(trials,sessions,{cycle,mainRequired,attentionRequired,includeFlagged});
 }
 
 export async function isReplicationCycle(env,projectId){

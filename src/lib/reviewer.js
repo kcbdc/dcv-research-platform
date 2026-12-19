@@ -1,10 +1,9 @@
 import {heterogeneity} from './research_followup.js';
-import { all, one, run, audit, enqueue } from './db.js';
-import { nowIso, uid, mulberry32, quantile, safeJson } from './util.js';
+import { one, run, audit, enqueue } from './db.js';
+import { nowIso, mulberry32, quantile } from './util.js';
 import { latestDefinition } from './define.js';
-import { refreshValidationMatrix } from './validation_matrix.js';
 import { bust } from './memo.js';
-import { selectPoolForCycle, isReplicationCycle, poolKey } from './human_pool.js';
+import { selectHumanAnalysis,snapshotHumanAnalysis } from './human_analysis.js';
 
 function metrics(rows){
   const correct=rows.filter(r=>Number(r.ai_correct)===1), wrong=rows.filter(r=>Number(r.ai_correct)===0);
@@ -65,32 +64,8 @@ export async function fitReviewerModel(env,projectId){
   // same protocol string from leaking into the current reviewer model and avoids JSON-expression scans.
   // v0.10.13: opt-in pooling of completed main_v2 participants from earlier cycles (same task-settings hash,
   // one session per subject). Never used for independent-replication cycles (fresh sample required).
-  const poolOn=Number(p?.human_pool_prior_cycles||0)===1&&!(await isReplicationCycle(env,projectId));
-  let completedIds,excludedIds,poolStats=null;
-  if(poolOn){
-    const {humanProtocolHash}=await import('./human_trials.js');
-    const sel=await selectPoolForCycle(env,projectId,{protocol,cycle,hash:await humanProtocolHash(env,projectId),mainRequired,attentionRequired});
-    completedIds=sel.included;excludedIds=new Set();poolStats=sel.stats;
-  }else{
-    const state=await all(env.DB,`SELECT rt.participant_hash,
-      SUM(CASE WHEN rt.trial_phase='main' AND rt.status='done' THEN 1 ELSE 0 END) main_n,
-      SUM(CASE WHEN rt.trial_phase='attention' AND rt.status='done' THEN 1 ELSE 0 END) attention_n,
-      EXISTS(SELECT 1 FROM reviewer_quality_flags q WHERE q.project_id=rt.project_id AND q.participant_hash=rt.participant_hash AND q.protocol_version=rt.protocol_version AND q.research_cycle=rt.research_cycle AND q.severity='EXCLUDE') excluded
-    FROM reviewer_trials rt
-    WHERE rt.project_id=? AND rt.protocol_version=? AND rt.research_cycle=?
-    GROUP BY rt.participant_hash`,[projectId,protocol,cycle]);
-    completedIds=new Set(state.filter(x=>Number(x.main_n||0)>=mainRequired&&Number(x.attention_n||0)>=attentionRequired).map(x=>String(x.participant_hash)));
-    excludedIds=new Set(state.filter(x=>Number(x.excluded||0)===1).map(x=>String(x.participant_hash)));
-  }
-  let rows=await all(env.DB,`SELECT o.participant_hash,rt.research_cycle,o.ai_confidence,o.ai_correct,o.human_accept,o.response_ms,o.recovered,o.recovery_ms,o.created_at
-    FROM reviewer_observations o JOIN reviewer_trials rt ON rt.id=o.trial_id
-    WHERE o.project_id=? AND rt.project_id=? AND rt.protocol_version=? AND ${poolOn?'rt.research_cycle<=?':'rt.research_cycle=?'} AND rt.trial_phase='main' AND rt.attention_check=0
-      AND o.response_ms>=? AND o.response_ms<=?
-    ORDER BY o.created_at`,[projectId,projectId,protocol,cycle,fastMs,slowMs]);
-  rows=rows.filter(r=>(poolOn?completedIds.has(poolKey(r.research_cycle,r.participant_hash)):completedIds.has(String(r.participant_hash)))&&!excludedIds.has(String(r.participant_hash)));
-  // Participant-cluster inference must use a distinct identity for every validated person.
-  // Only one cycle per cross-cycle subject enters the pooled model.
-  if(poolOn)rows=rows.map(r=>({...r,participant_hash:poolKey(r.research_cycle,r.participant_hash)}));
+  const analysis=await selectHumanAnalysis(env,projectId,p,def);
+  const rows=analysis.rows,poolStats=analysis.metadata.pool;
   const lastObserved=rows.at(-1)?.created_at??'';
   const marker=p;
   const minParticipants=Number(v.min_human_participants||32),minCorrect=Number(v.min_human_correct_trials||300),minWrong=Number(v.min_human_wrong_trials||200),B=Math.max(300,Math.min(1000,Number(v.cluster_bootstrap_n||300)));
@@ -98,23 +73,35 @@ export async function fitReviewerModel(env,projectId){
   const gate={participants:{observed:participantN,required:minParticipants,pass:participantN>=minParticipants},correct_trials:{observed:correctN,required:minCorrect,pass:correctN>=minCorrect},wrong_trials:{observed:wrongN,required:minWrong,pass:wrongN>=minWrong}};
   const cluster=clusterBootstrap(rows,B,20261004),disc=cluster?.ci95?.discrimination_delta||null;
   const minDelta=Number(v.human_min_discrimination_delta??.15);gate.discrimination={estimate:metrics(rows).discrimination_delta,ci95:disc,required:`cluster-bootstrap lower bound >= ${minDelta}`,minimum_effect:minDelta,pass:!!disc&&Number(disc.lo)>=minDelta};
-  gate.quality={excluded_participants:excludedIds.size,completed_participants:completedIds.size,protocol,pass:true,human_pool:poolStats};
+  gate.quality={excluded_participants:analysis.metadata.excluded,completed_participants:analysis.metadata.completed,protocol,pass:true,human_pool:poolStats};
   gate.heterogeneity=heterogeneity(rows);
   const sampleReady=gate.participants.pass&&gate.correct_trials.pass&&gate.wrong_trials.pass;
-  if(!sampleReady||!gate.discrimination.pass){
-    const status=sampleReady&&disc&&disc.lo!=null&&Number.isFinite(Number(disc.lo))?'FAIL':'HOLD';
-    const reason=status==='FAIL'?'human_discrimination_acceptance_not_met':'human_sample_or_interval_incomplete';
-    await run(env.DB,`UPDATE projects SET reviewer_hold_marker=? WHERE id=?`,[marker?.reviewer_last_observed_at??'',projectId]);
-    await audit(env,projectId,'agent',status==='FAIL'?'reviewer.fit.fail':'reviewer.fit.hold','project',projectId,{cycle,revision:Number(p?.evidence_revision||0),n:rows.length,gate,reason,cluster_bootstrap:cluster});
-    if(status==='FAIL')await refreshValidationMatrix(env,projectId);
+  if(!sampleReady||!disc||disc.lo==null||!Number.isFinite(Number(disc.lo))){
+    const status='HOLD',reason='human_sample_or_interval_incomplete';
+    await run(env.DB,`UPDATE projects SET reviewer_hold_marker=? WHERE id=? AND research_cycle=? AND evidence_revision=?`,[marker?.reviewer_last_observed_at??'',projectId,cycle,Number(p.evidence_revision)]);
+    await audit(env,projectId,'agent','reviewer.fit.hold','project',projectId,{cycle,revision:Number(p?.evidence_revision||0),n:rows.length,gate,reason,cluster_bootstrap:cluster});
     return {status,n:rows.length,participants:participantN,gate,reason,cluster_bootstrap:cluster};
   }
-  const point=metrics(rows),byConfidence=[...new Set(rows.map(r=>Number(r.ai_confidence)))].sort((a,b)=>a-b).map(confidence=>({confidence,...metrics(rows.filter(r=>Number(r.ai_confidence)===confidence))})),mixed=fitMixedLogitApprox(rows),model={...point,by_confidence:byConfidence,mixed_effects:mixed,participant_accept_sd:Number(mixed.participant_intercept_sd||0),participants:participantN,human_protocol:protocol,last_observed_at:lastObserved,cluster_bootstrap:cluster,sample_gate:gate,quality_control:{fast_ms:Number(v.human_fast_ms||800),slow_ms:Number(v.human_slow_ms||60000),max_fast_share:Number(v.human_max_fast_share||.30),attention_fail_max:Number(v.human_attention_fail_max||1),min_discrimination_delta:Number(v.human_min_discrimination_delta||.15),excluded_participants:excludedIds.size},analysis_plan:'Operational reviewer model fits penalized random-intercept logistic accept ~ ai_correct * confidence + (1|participant), stores confidence-stratified rates, and gates promotion with participant-cluster bootstrap plus a preregistered minimum discrimination effect. Full confirmatory GLMM inference remains reproducible from exported trial-level data.',unit_of_inference:'participant cluster'};
+  const point=metrics(rows),byConfidence=[...new Set(rows.map(r=>Number(r.ai_confidence)))].sort((a,b)=>a-b).map(confidence=>({confidence,...metrics(rows.filter(r=>Number(r.ai_confidence)===confidence))})),mixed=fitMixedLogitApprox(rows),model={...point,by_confidence:byConfidence,mixed_effects:mixed,participant_accept_sd:Number(mixed.participant_intercept_sd||0),participants:participantN,human_protocol:protocol,last_observed_at:lastObserved,cluster_bootstrap:cluster,sample_gate:gate,quality_control:{fast_ms:Number(v.human_fast_ms||800),slow_ms:Number(v.human_slow_ms||60000),max_fast_share:Number(v.human_max_fast_share||.30),attention_fail_max:Number(v.human_attention_fail_max||1),min_discrimination_delta:Number(v.human_min_discrimination_delta||.15),excluded_participants:analysis.metadata.excluded},analysis_plan:'Operational reviewer model fits penalized random-intercept logistic accept ~ ai_correct * confidence + (1|participant), stores confidence-stratified rates, and gates promotion with participant-cluster bootstrap plus a preregistered minimum discrimination effect. Full confirmatory GLMM inference remains reproducible from exported trial-level data.',unit_of_inference:'participant cluster'};
+  const sensitivity=await selectHumanAnalysis(env,projectId,p,def,{includeFlagged:true});
+  model.sensitivity={scope:'Exploratory only: completed participants including EXCLUDE-flagged; same timing, hash and identity rules; never used for deployment gate',primary:point,inclusive:metrics(sensitivity.rows),inclusive_cluster:clusterBootstrap(sensitivity.rows,B,20261004),inclusive_participants:new Set(sensitivity.rows.map(r=>r.participant_hash)).size};
   model.human_pool=poolStats;
-  const ver=await one(env.DB,`SELECT COALESCE(MAX(version),0) v FROM reviewer_models WHERE project_id=?`,[projectId]);
-  const id=uid('reviewermodel');await run(env.DB,`INSERT INTO reviewer_models(id,project_id,version,model_json,created_at,research_cycle,evidence_revision) VALUES(?,?,?,?,?,?,?)`,[id,projectId,(ver?.v||0)+1,JSON.stringify(model),nowIso(),Number(p?.research_cycle||1),Number(p?.evidence_revision||0)]);
-  bust(env,projectId,'reviewer:latest'); await audit(env,projectId,'agent','reviewer.fit.complete','reviewer_model',id,model); await enqueue(env,projectId,'recompute_project',{},65);
-  return {status:'CONFIRM',id,model};
+  model.fit_status='FITTED';
+  model.performance_status=gate.discrimination.pass?'PASS':Number(disc.hi)<minDelta?'FAIL':'HOLD';
+  model.deployment_eligible=gate.discrimination.pass;
+  model.analysis_scope=analysis.metadata;
+  model.analysis_snapshot_id=await snapshotHumanAnalysis(env,projectId,analysis);
+  model.exploratory_only=!model.deployment_eligible;
+  const id='reviewermodel_'+model.analysis_snapshot_id;
+  const inserted=await run(env.DB,`INSERT OR IGNORE INTO reviewer_models(id,project_id,version,model_json,created_at,research_cycle,evidence_revision)
+    SELECT ?,?,(SELECT COALESCE(MAX(version),0)+1 FROM reviewer_models WHERE project_id=?),?,?,?,?
+    WHERE EXISTS(SELECT 1 FROM projects WHERE id=? AND research_cycle=? AND evidence_revision=?)
+    AND NOT EXISTS(SELECT 1 FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=?)`,[id,projectId,projectId,JSON.stringify(model),nowIso(),cycle,Number(p.evidence_revision),projectId,cycle,Number(p.evidence_revision),projectId,cycle,Number(p.evidence_revision)]);
+  if(!Number(inserted.meta?.changes||0))return {status:'ALREADY_FITTED_OR_SUPERSEDED'};
+  bust(env,projectId); await run(env.DB,'UPDATE projects SET reviewer_hold_marker=NULL WHERE id=? AND research_cycle=? AND evidence_revision=?',[projectId,cycle,Number(p.evidence_revision)]);
+  await audit(env,projectId,'agent','reviewer.fit.complete','reviewer_model',id,{...model,cycle,revision:Number(p.evidence_revision)});
+  await enqueue(env,projectId,'recompute_project',{},65);
+  return {status:'CONFIRM',fit_status:'FITTED',performance_status:model.performance_status,id,model};
 }
 
 export const __test={metrics,clusterBootstrap};

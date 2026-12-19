@@ -1,3 +1,4 @@
+import {researchOutcome} from './lib/research_outcome.js';
 import {freezeFinal,queueFinal,currentFinal} from './lib/research_final.js';
 import {freezeStoppingRule} from './lib/research_followup.js';
 import {researchDashboard} from './lib/research_decision.js';
@@ -343,6 +344,7 @@ async function api(request,env,ctx=null){
     if(parts[3]==='external-validity' && parts.length===4 && method==='GET'){ return json(await assessExternalValidity(env,projectId)); }
     if(parts[3]==='external-validity' && parts[4]==='datasets' && method==='POST'){ try{return json(await registerExternalValidityDataset(env,projectId,await bodyJson(request)),201);}catch(e){return json({error:String(e.message||e)},400);} }
     if(parts[3]==='external-validity' && parts[4]==='evaluations' && method==='POST'){ try{return json(await recordExternalValidityEvaluation(env,projectId,await bodyJson(request)),201);}catch(e){return json({error:String(e.message||e)},400);} }
+    if(parts[3]==='research-outcome' && method==='GET'){const p=await one(env.DB,'SELECT research_cycle,evidence_revision FROM projects WHERE id=?',[projectId]);return json(await researchOutcome(env,projectId,Number(p.research_cycle),Number(p.evidence_revision))||{status:'IN_PROGRESS'});}
     if(parts[3]==='reviewer-glmm-package' && method==='GET'){ return json(await buildReviewerGlmmPackage(env,projectId)); }
     if(parts[3]==='research-stopping' && method==='POST'){ return json(await freezeStoppingRule(env,projectId,await bodyJson(request)),201); }
     if(parts[3]==='research-confirm' && method==='GET')return json(await currentFinal(env,projectId));
@@ -395,13 +397,14 @@ async function api(request,env,ctx=null){
 > 아래 본문의 수치·표는 보고서 작성 당시의 증거 스냅샷(Cycle ${r?.research_cycle||'-'} · Evidence r${r?.evidence_revision??'-'})입니다.${stale?' 현재 보고서는 이전 증거 스냅샷이며 최신 보고서 재생성을 자동 요청했습니다.':''} 단, 논문 사용 전 점검 사항의 인간 참가자 현황은 현재 DB 상태를 반영해 표시합니다.
 
 `;
-      const matrixLive=(!stale&&r)?await buildThesisData(env,projectId).then(x=>x.validation_matrix).catch(()=>null):null;
-      const md=r?patchLegacyMatrixLabels(patchLiveOfficialTable(patchLiveHumanPool(patchLiveHumanChecklist(r.content_markdown,{
+      const immutableReport=!!safeJson(r?.data_json,{}).research_report_kind;
+      const matrixLive=(!stale&&r&&!immutableReport)?await buildThesisData(env,projectId).then(x=>x.validation_matrix).catch(()=>null):null;
+      const md=r?(immutableReport?r.content_markdown:patchLegacyMatrixLabels(patchLiveOfficialTable(patchLiveHumanPool(patchLiveHumanChecklist(r.content_markdown,{
         ...liveHuman,
         publication_participants:livePool?.enabled?Number(livePool.poolable_total||0):liveHuman.publication_participants,
         min_participants:minHuman
-      }),livePool),liveOfficial)):'';
-      return r?json({...r,stale,live_human:liveHuman,live_pool:livePool,live_official:liveOfficial,current_cycle:Number(p?.research_cycle||1),current_revision:Number(p?.evidence_revision||0),content_markdown:liveNotice+(!stale?patchLiveMatrixTable(md,matrixLive):md),data:safeJson(r.data_json,{})}):json({error:'report_not_ready'},404);
+      }),livePool),liveOfficial))):'';
+      return r?json({...r,stale,live_human:liveHuman,live_pool:livePool,live_official:liveOfficial,current_cycle:Number(p?.research_cycle||1),current_revision:Number(p?.evidence_revision||0),content_markdown:(immutableReport?liveNotice.replace('단, 논문 사용 전 점검 사항의 인간 참가자 현황은 현재 DB 상태를 반영해 표시합니다.','본문은 작성 당시 스냅샷으로 유지되며 위 현황만 현재 DB 수치입니다.'):liveNotice)+(!stale&&!immutableReport?patchLiveMatrixTable(md,matrixLive):md),data:safeJson(r.data_json,{})}):json({error:'report_not_ready'},404);
     }
     if(parts[3]==='report' && method==='POST'){ if(['github-actions','hybrid'].includes(env.COMPUTE_EXECUTOR)){await enqueueOnce(env,projectId,'generate_report',{},95);return json({status:'queued',transport:'github-actions'},202);} return json(await generateReport(env,projectId)); }
     if(parts[3]==='thesis' && method==='GET'){ try{

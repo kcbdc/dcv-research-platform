@@ -36,7 +36,7 @@ test('new external data after computation opens a new research cycle from Measur
   const r=await registerEvidence(env,'p',{kind:'EXTERNAL_DATA',source:'test'});
   assert.equal(r.full_cycle,true); assert.equal(r.research_cycle,2); assert.equal(r.impact_from,'measure');
   const p=env.DB.raw.prepare(`SELECT * FROM projects WHERE id='p'`).get(); assert.equal(p.research_cycle,2); assert.equal(p.candidate_count,0); assert.equal(p.current_stage,'measure');
-  const old=env.DB.raw.prepare(`SELECT status,last_error FROM jobs WHERE id='j'`).get(); assert.equal(old.status,'failed'); assert.match(old.last_error,/superseded/);
+  const old=env.DB.raw.prepare(`SELECT status,last_error FROM jobs WHERE id='j'`).get(); assert.equal(old.status,'superseded'); assert.match(old.last_error,/superseded/);
   const snap=env.DB.raw.prepare(`SELECT COUNT(*) n FROM evidence_snapshots WHERE project_id='p'`).get(); assert.equal(snap.n,1);
 });
 

@@ -1,6 +1,6 @@
 import { all, one, run, audit, enqueue } from './db.js';
 import { latestDefinition } from './define.js';
-import { nowIso, uid, safeJson } from './util.js';
+import { nowIso, uid, safeJson, stableStringify, sha256Hex } from './util.js';
 import { computeRegretTable } from './compute.js';
 import { refreshValidationMatrix } from './validation_matrix.js';
 
@@ -33,9 +33,9 @@ export async function validateProject(env,projectId){
       else {status='HOLD';reason='robust_boundary_unresolved';}
     }
     const rg=regretMap[cand.id]||null;
-    inserts.push(env.DB.prepare(`INSERT INTO validations(id,project_id,candidate_id,validation_type,status,result_json,created_at,evidence_revision) VALUES(?,?,?,?,?,?,?,?)`).bind(
-      uid('val'),projectId,cand.id,'robust',status,JSON.stringify({reason,max_regret:rg?.max_regret??null,mean_regret:rg?.mean_regret??null,confirmation:conf?{classification:conf.classification,metrics:conf.metrics,ci:conf.ci}:null,historical:hist?{classification:hist.classification,metrics:hist.metrics,ci:hist.ci,scenario_scores:hist.scenario_scores}:null,stress:stress?{classification:stress.classification,metrics:stress.metrics,ci:stress.ci,scenario_scores:stress.scenario_scores}:null}),nowIso(),rev
-    ));
+    const resultJson=JSON.stringify({reason,max_regret:rg?.max_regret??null,mean_regret:rg?.mean_regret??null,confirmation:conf?{classification:conf.classification,metrics:conf.metrics,ci:conf.ci}:null,historical:hist?{classification:hist.classification,metrics:hist.metrics,ci:hist.ci,scenario_scores:hist.scenario_scores}:null,stress:stress?{classification:stress.classification,metrics:stress.metrics,ci:stress.ci,scenario_scores:stress.scenario_scores}:null});
+    const validationId='val_'+await sha256Hex(stableStringify({projectId,cycle,rev,candidate:cand.id,type:'robust',status,resultJson}));
+    inserts.push(env.DB.prepare(`INSERT OR IGNORE INTO validations(id,project_id,candidate_id,validation_type,status,result_json,created_at,evidence_revision) VALUES(?,?,?,?,?,?,?,?)`).bind(validationId,projectId,cand.id,'robust',status,resultJson,nowIso(),rev));
     if(status==='CONFIRM')confirmed++; else if(status==='HOLD')boundary++; else rejected++;
   }
   for(let i=0;i<inserts.length;i+=50)await env.DB.batch(inserts.slice(i,i+50));   // 후보당 개별 INSERT 왕복 → 50건 배치

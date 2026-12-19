@@ -150,7 +150,7 @@ export async function refreshValidationMatrix(env,projectId,{candidateId=null,ca
     // Synthetic confirmation are never sent to the human gate, so they stay NA.
     let humanDetail=null;
     if(humanFailed&&row.synthetic_status==='PASS'){row.human_status='FAIL';humanDetail={status:'FAIL',source:'reviewer_fit',reason:fitDetail.reason,result:fitDetail};}
-    else if(h){row.human_status=validationStatus(h.status);humanDetail={status:h.status,source:h.validation_type,result:safeJson(h.result_json,{})};}
+    else if(h){row.human_status=validationStatus(h.status);const hr=safeJson(h.result_json,{});humanDetail={status:h.status,source:h.validation_type,result:hr,reviewer_performance_status:hr.reviewer_performance_status||'UNKNOWN',scope:'candidate_simulation_not_deployment_approval'};}
     else if(row.synthetic_status==='PASS'){
       row.human_status='HOLD';
       humanDetail={status:'HOLD',source:'pending',reason:(await hasReviewerModel())?'HUMAN_RECOMPUTE_PENDING':'HUMAN_REVIEWER_MODEL_PENDING',result:{}};

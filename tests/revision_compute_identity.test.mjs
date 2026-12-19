@@ -59,3 +59,19 @@ test('validation does not confirm a candidate from stale historical/stress runs'
   assert.equal(details.historical,null);
   assert.equal(details.stress,null);
 });
+
+test('attested identical robust inputs reuse evidence without rerunning the scenario; changed code cannot reuse',async()=>{
+  const DB=makeDb(),pid=await seedProject(DB,{candidates:1,reviewer:0,episodes:0});
+  const def={research_question:'test',design:{max_candidates:1},constraints:{loss_max:10,loss_exceed_max:1,fp_max:1,fn_max:1,review_burden_max:1,recovery_time_max:100,confidence:.95},benchmark:{horizon:10},validation:{exploration_n:10,confirmation_n:10,robust_n:10}};
+  DB.raw.prepare('UPDATE definitions SET content_json=?').run(JSON.stringify(def));
+  DB.raw.exec("DELETE FROM simulation_runs; DELETE FROM validations; UPDATE projects SET status='running',evidence_revision=4; UPDATE design_candidates SET status='confirmed_feasible'");
+  const env={DB,COMPUTE_EXECUTOR:'github-actions',EXTERNAL_RUNTIME:'github-actions',RUNNER_CODE_REVISION:'attested-test-sha'};
+  const a=await computeCandidate(env,pid,'cand_0','historical',0);
+  DB.raw.exec('UPDATE projects SET evidence_revision=5');bust(env,pid);
+  const b=await computeCandidate(env,pid,'cand_0','historical',0);
+  const br=JSON.parse(DB.raw.prepare('SELECT result_json FROM simulation_runs WHERE id=?').get(b.id).result_json);
+  assert.equal(br.source_run_id,a.id);assert.equal(br.reviewer_model_id,'preregistered_degraded_reviewer_v1');
+  DB.raw.exec('UPDATE projects SET evidence_revision=6');bust(env,pid);
+  const c=await computeCandidate({...env,RUNNER_CODE_REVISION:'changed-test-sha'},pid,'cand_0','historical',0);
+  assert.equal(JSON.parse(DB.raw.prepare('SELECT result_json FROM simulation_runs WHERE id=?').get(c.id).result_json).source_run_id,null);
+});

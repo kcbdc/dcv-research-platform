@@ -84,6 +84,7 @@ test('recompute covers every confirmed_feasible candidate; only robust-confirmed
   DB.raw.exec(`UPDATE design_candidates SET status='confirmed_feasible' WHERE id IN ('cand_0','cand_1'); UPDATE design_candidates SET status='infeasible' WHERE id='cand_2';`);
   const ts=now();
   DB.raw.prepare(`INSERT INTO validations(id,project_id,candidate_id,validation_type,status,result_json,created_at,evidence_revision) VALUES('rb',?,'cand_0','robust','CONFIRM','{}',?,0)`).run(pid,ts);
+  await DB.prepare("INSERT INTO reviewer_models(id,project_id,version,model_json,created_at,research_cycle,evidence_revision) VALUES('rm',?,1,'{}',?,1,0)").bind(pid,ts).run();
   const q=await enqueueRecompute({DB},pid);
   assert.equal(q.queued,2);
   const jobs=DB.raw.prepare(`SELECT payload_json FROM jobs WHERE type='compute_candidate' AND phase='recompute'`).all().map(j=>JSON.parse(j.payload_json).candidate_id).sort();

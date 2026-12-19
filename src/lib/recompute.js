@@ -1,5 +1,5 @@
 import { all, one, run, audit, enqueue, enqueueMany } from './db.js';
-import { nowIso, uid, safeJson } from './util.js';
+import { nowIso, uid, safeJson, sha256Hex, stableStringify } from './util.js';
 import { refreshValidationMatrix } from './validation_matrix.js';
 
 // Human-reviewer recompute targets: every Synthetic-confirmed candidate (status='confirmed_feasible') of the
@@ -8,10 +8,12 @@ import { refreshValidationMatrix } from './validation_matrix.js';
 // robust-confirmed candidates get 'human_recompute'; the rest get display-only 'human_screen' (see finalize).
 export async function enqueueRecompute(env,projectId){
   const p=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]); const cycle=Number(p?.research_cycle||1),rev=Number(p?.evidence_revision||0);
-  const targets=await all(env.DB,`SELECT c.id id FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible' ORDER BY c.id`,[projectId,cycle]);
-  await enqueueMany(env,projectId,'compute_candidate',targets.map(c=>({candidate_id:c.id,phase:'recompute',cycle:0})),70);   // 루프 안 개별 enqueue → 배치
-  await audit(env,projectId,'agent','recompute.queued','project',projectId,{queued:targets.length,model:'empirical_reviewer',evidence_revision:rev,scope:'confirmed_feasible'});
-  return{queued:targets.length};
+  const rm=await one(env.DB,'SELECT id FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? ORDER BY version DESC LIMIT 1',[projectId,cycle,rev]);
+  if(!rm)return {queued:0,reason:'empirical_reviewer_model_required'};
+  const targets=await all(env.DB,`SELECT c.id id FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible' AND NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='recompute' AND r.evidence_revision=?) ORDER BY c.id`,[projectId,cycle,rev]);
+  const queued=await enqueueMany(env,projectId,'compute_candidate',targets.map(c=>({candidate_id:c.id,phase:'recompute',cycle:0,evidence_revision:rev})),70);   // 루프 안 개별 enqueue → 배치
+  await audit(env,projectId,'agent','recompute.queued','project',projectId,{queued,model:'empirical_reviewer',evidence_revision:rev,scope:'confirmed_feasible'});
+  return{queued};
 }
 export async function finalizeRecompute(env,projectId){
   const p=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]); const cycle=Number(p?.research_cycle||1),rev=Number(p?.evidence_revision||0);
@@ -36,8 +38,8 @@ export async function finalizeRecompute(env,projectId){
     }
     if(type==='human_recompute'){if(status==='CONFIRM')confirmed++;else if(status==='REJECT')rejected++;else hold++;}
     else screened++;
-    stmts.push(env.DB.prepare(`INSERT INTO validations(id,project_id,candidate_id,validation_type,status,result_json,created_at,evidence_revision) VALUES(?,?,?,?,?,?,?,?)`).bind(uid('val'),projectId,x.id,type,status,JSON.stringify({classification:ev?.classification||null,metrics:ev?.metrics||null,ci:ev?.ci||null,boundary_score:ev?.boundary_score||null,reviewer_used:ev?.reviewer_used||false,scope:type==='human_recompute'?'robust_confirmed':'matrix_screen_only'}),ts,rev));
+    stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO validations(id,project_id,candidate_id,validation_type,status,result_json,created_at,evidence_revision) VALUES(?,?,?,?,?,?,?,?)`).bind('val_'+await sha256Hex(stableStringify({projectId,cycle,rev,candidate:x.id,type,status,ev})),projectId,x.id,type,status,JSON.stringify({classification:ev?.classification||null,metrics:ev?.metrics||null,ci:ev?.ci||null,boundary_score:ev?.boundary_score||null,reviewer_used:ev?.reviewer_used||false,reviewer_model_id:ev?.reviewer_model_id||null,reviewer_performance_status:ev?.reviewer_performance_status||'LEGACY',scope:type==='human_recompute'?'robust_confirmed':'matrix_screen_only'}),ts,rev));
   }
   for(let i=0;i<stmts.length;i+=50)await env.DB.batch(stmts.slice(i,i+50));
-  const result={confirmed,rejected,hold,screened,total:ids.length,robust_confirmed:robust.size};await refreshValidationMatrix(env,projectId);await audit(env,projectId,'agent','recompute.finalize','project',projectId,result);if(confirmed>0)await enqueue(env,projectId,'approve_project',{},90);return result;
+  const result={confirmed,rejected,hold,screened,total:ids.length,robust_confirmed:robust.size};await refreshValidationMatrix(env,projectId);await audit(env,projectId,'agent','recompute.finalize','project',projectId,result);if(confirmed>0){const rm=await one(env.DB,'SELECT model_json FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? ORDER BY version DESC LIMIT 1',[projectId,cycle,rev]);if(rm&&safeJson(rm.model_json,{}).deployment_eligible!==false)await enqueue(env,projectId,'approve_project',{},90);}return result;
 }

@@ -1,3 +1,11 @@
+## v0.10.17 — Research integrity / evidence lineage
+- Separate fit success from minimum discrimination gate; preserve negative human evidence and allow empirical recomputation.
+- Immutable human dataset snapshots shared by review model, thesis statistics and GLMM export; exploratory inclusion sensitivity and quality flag reasons.
+- Independent internal research outcome and deployment eligibility, immutable final/interim report content, report generation does not change project status.
+- Exact input-dependency fingerprints and attested robust run reuse; actual reviewer model identifiers and explicit external scenario claim scope.
+- Superseded job taxonomy; idempotent candidate enqueue/validation/model writes; opt-in calibration and explanation experiment settings without modifying the active default.
+- Migration 0043 required. Existing raw observations and prior runs retained. Independent GLMM requires external R/lme4 and digest; no automatic claim of completed external validation.
+
 ## v0.10.16 — D1 rows-read reduction
 - Fix v0.10.14 regression: stranded-candidate sweep scanned the jobs table per candidate; in-memory throttles reset per isolate. Durable sweep throttle (migration 0042 maintenance_sweeps).
 - Worker job claims seek idx_jobs_status_type_run (0042); Cron safety-net advance every ADVANCE_TICK_MINUTES (10); hybrid stall check every 180 s; runner status probes 1 row while the runner is active.

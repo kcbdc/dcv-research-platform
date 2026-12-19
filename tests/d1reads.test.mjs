@@ -119,12 +119,12 @@ test('cron wakes stranded due jobs (queued, due, but no message) and leaves not-
   assert.match(plan(db, `SELECT id,project_id,type FROM jobs WHERE status='queued' AND run_after<=? ORDER BY priority ASC, created_at ASC LIMIT ?`, 'x', 10), /idx_jobs_claim/);
 });
 
-test('buildThesisData scans simulation_runs and reviewer_observations once each (no duplicate aggregates)', async () => {
+test('buildThesisData bounds live human selection plus cumulative aggregate reads', async () => {
   const db = makeDb(); const pid = await seedProject(db, { candidates: 30, reviewer: 50, episodes: 10 });
   const log = []; const wrapped = { ...db, prepare: sql => { log.push(sql); return db.prepare(sql); } };
   await buildThesisData({ DB: wrapped }, pid);
   const n = re => log.filter(q => re.test(q)).length;
-  assert.equal(n(/FROM reviewer_observations/i), 1);
+  assert.ok(n(/FROM reviewer_observations/i) <= 2, 'live eligible rows + historical cumulative aggregate; frozen snapshots need only aggregate');
   assert.ok(n(/FROM simulation_runs/i) <= 2, 'one full read + at most the selected-candidate evidence lookup');
   assert.equal(n(/GROUP BY phase/i), 0);
 });

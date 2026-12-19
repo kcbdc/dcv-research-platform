@@ -5,10 +5,12 @@ import { buildThesisData } from './thesis.js';
 export async function thesisFingerprint(env, projectId) {
   const r = await one(env.DB, `SELECT p.research_cycle c, p.evidence_revision v, COALESCE(p.reviewer_obs_count,0) h,
       (SELECT MAX(created_at) FROM simulation_runs WHERE project_id=p.id) sr,
-      (SELECT MAX(created_at) FROM validations WHERE project_id=p.id) va
+      (SELECT MAX(created_at) FROM validations WHERE project_id=p.id) va,
+      (SELECT MAX(created_at) FROM reviewer_models WHERE project_id=p.id) rm,
+      (SELECT MAX(created_at) FROM research_outcomes WHERE project_id=p.id) ro
     FROM projects p WHERE p.id=?`, [projectId]);
   if (!r) throw new Error('project_not_found');
-  return { cycle: Number(r.c || 1), revision: Number(r.v || 0), fingerprint: [r.c, r.v, r.h, r.sr || '', r.va || ''].join('|') };
+  return { cycle: Number(r.c || 1), revision: Number(r.v || 0), fingerprint: [r.c, r.v, r.h, r.sr || '', r.va || '',r.rm||'',r.ro||''].join('|') };
 }
 
 export async function buildThesisSnapshot(env, projectId) {

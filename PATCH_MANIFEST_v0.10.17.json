@@ -1,0 +1,193 @@
+{
+  "version": "0.10.17",
+  "base_version": "0.10.16",
+  "base_commit": "f80b2370e770d69c2dad1f72640295dad1ec9004",
+  "migration_required": "0043_research_outcomes_and_human_snapshots.sql",
+  "modified_files": [
+    {
+      "path": "CHANGELOG.md",
+      "sha256": "5c6cd73ab1051d0bd8753e30a540dba7caeff984ff2186c0169c991bf5982ef2",
+      "bytes": 50978
+    },
+    {
+      "path": "PATCH_NOTES_v0.10.17.md",
+      "sha256": "ac768cf0d298e05f98ac458ccc6d0fbc97214bfb103e079620047f76f91ff725",
+      "bytes": 7532
+    },
+    {
+      "path": "TEST_REPORT_v0.10.17.txt",
+      "sha256": "9def7e9215e3d3801c27cdf24be39876050cd63422060d955f7d00ba197e6648",
+      "bytes": 37949
+    },
+    {
+      "path": "migrations/0043_research_outcomes_and_human_snapshots.sql",
+      "sha256": "f9df437e881c17cd7f6fc84709bf8089a0d4acae1a5823e90ed7e17d207e03e5",
+      "bytes": 2511
+    },
+    {
+      "path": "package-lock.json",
+      "sha256": "e86696a96f09cb59569692eb9f426692c9d5ab128abaf9e7ed6a3015d10c1dd0",
+      "bytes": 49472
+    },
+    {
+      "path": "package.json",
+      "sha256": "c1f5abb53eea68d7b91d0e5bbb80ee75a46a10318559fcaefacc62f8ece510af",
+      "bytes": 1336
+    },
+    {
+      "path": "public/app.js",
+      "sha256": "709bdb65cf7bd2ef65ee632b640c73eb4b0b36fe64719b49de1452729808b0ff",
+      "bytes": 89288
+    },
+    {
+      "path": "scripts/verify-reviewer-glmm.mjs",
+      "sha256": "10251591704ed728fd1327f6d33c6a5fc52ead89aa28778e75017242200f07a6",
+      "bytes": 1589
+    },
+    {
+      "path": "src/index.js",
+      "sha256": "ee0dcc074cccc905b91da1c434ea3c23da816a4c5ab12caa5f22693ebc5828c9",
+      "bytes": 53173
+    },
+    {
+      "path": "src/lib/approve.js",
+      "sha256": "5e431cf75c983970e72e4a4ba2775a7b94b43b97a67ca16f5f269c4a713296b5",
+      "bytes": 7615
+    },
+    {
+      "path": "src/lib/compute.js",
+      "sha256": "6af58895d24eaaa28fd73be268784f15660fe97a427f66a0ceb64d900935cab2",
+      "bytes": 64971
+    },
+    {
+      "path": "src/lib/db.js",
+      "sha256": "5662534b4d7aac614ab48c1420f03096341c15e335808e434aa08379847bb7ec",
+      "bytes": 15438
+    },
+    {
+      "path": "src/lib/evidence.js",
+      "sha256": "daa238557bf99ae3d1897bf2b80b00dd5cb9769c2f4cfd64d7bd5eef62d61f66",
+      "bytes": 14361
+    },
+    {
+      "path": "src/lib/glmm_export.js",
+      "sha256": "45c2e0c1b3a7d50f8d8e88d6b1ca4329794b159f325f98847f0d31b325312f17",
+      "bytes": 3570
+    },
+    {
+      "path": "src/lib/human_analysis.js",
+      "sha256": "74d97f9bac1ce0861fb4f9b87cb41628a799dd2466e85a24a38e30e9a36c077c",
+      "bytes": 5504
+    },
+    {
+      "path": "src/lib/human_pool.js",
+      "sha256": "54fcc024509a622267177946e646096c0dad08fd7e496315aa7e332158d2ebf9",
+      "bytes": 6455
+    },
+    {
+      "path": "src/lib/human_trials.js",
+      "sha256": "d4b8eee24d3f6b985ed920fc824959f982c6d596367ed756e1f2245bf583d060",
+      "bytes": 23974
+    },
+    {
+      "path": "src/lib/lab_code_bundle.js",
+      "sha256": "b6eda722f6067bf54c80085f4689b7311d18bd225eff2056e6c7836493fbc5ae",
+      "bytes": 874086
+    },
+    {
+      "path": "src/lib/orchestrator.js",
+      "sha256": "e85b9c56bb5e20e72ce50fb5bb8ad4529fbcd69c7693781fd0cd112187ccfc27",
+      "bytes": 48079
+    },
+    {
+      "path": "src/lib/recompute.js",
+      "sha256": "1f23359e73f9f43a8357bafa4d7b3747f7a878fdaaa1494ed806d85466b4c63d",
+      "bytes": 5657
+    },
+    {
+      "path": "src/lib/report.js",
+      "sha256": "3c95066e5f340e7c3217038b47ee70d502ce5769cc12b8b15f04f9059baef0df",
+      "bytes": 58054
+    },
+    {
+      "path": "src/lib/research_decision.js",
+      "sha256": "96e975e362e8a54e5df9a12f641266626f3a41866f391f126a0ac11c2939781e",
+      "bytes": 7019
+    },
+    {
+      "path": "src/lib/research_outcome.js",
+      "sha256": "f221d2a170e3f48a2c1141f5458309f4b6b2115c933dacf3b3d97c168e6f00c4",
+      "bytes": 2686
+    },
+    {
+      "path": "src/lib/reviewer.js",
+      "sha256": "13f7cd25e2239a1c82c423d2fc701930f3ca7ab30a79b334bcab81713589a1f1",
+      "bytes": 12615
+    },
+    {
+      "path": "src/lib/thesis.js",
+      "sha256": "259790c08997641788c5324bdb7a0e1ae9f56d9d8fd1ffab8b2b6457a0b59747",
+      "bytes": 52950
+    },
+    {
+      "path": "src/lib/thesis_snapshot.js",
+      "sha256": "0a881dc5bebc2255fab60a52ab1b30c5848cf6da9dfc5c32d0bd546f69b79b18",
+      "bytes": 3559
+    },
+    {
+      "path": "src/lib/util.js",
+      "sha256": "ea6556c2340009ea0a0b9571a22636a069af5e9dc4fde71ce49b0ac5e9872370",
+      "bytes": 1975
+    },
+    {
+      "path": "src/lib/validate.js",
+      "sha256": "c4c7099528d05a4751827a0797a59cacc3a9a914b4e5c132df8a127bb82fdbed",
+      "bytes": 4974
+    },
+    {
+      "path": "src/lib/validation_matrix.js",
+      "sha256": "8addcd472c7a790c384eecceed4359a6ffcf9f182e201f4a0fe957bd06a2eb1e",
+      "bytes": 19226
+    },
+    {
+      "path": "tests/d1reads.test.mjs",
+      "sha256": "ec9dd00baa9a6d993e7fd7179fd97ea94f8f10c0d5e2ab62225b6e3a54874b5c",
+      "bytes": 11090
+    },
+    {
+      "path": "tests/evidence.test.mjs",
+      "sha256": "e30e5af3f7dd784982e67aa368f5e1d9bf838905f12df2821ab2a9b8f48b17a8",
+      "bytes": 4473
+    },
+    {
+      "path": "tests/human_matrix_screen.test.mjs",
+      "sha256": "1061658df7fa4ced3299ab5d7b47452e0c699de3f47fabc47a5fc328e854710b",
+      "bytes": 8196
+    },
+    {
+      "path": "tests/pipeline_recovery.test.mjs",
+      "sha256": "a00ab749cc7a835dc981aa18765f6501c5c91a686f6d25cbac343cca4ba00ec9",
+      "bytes": 3065
+    },
+    {
+      "path": "tests/revision_compute_identity.test.mjs",
+      "sha256": "8e3a9b618941ebf382447fdeeea3cb6be911fd7a96e2cc5bc5217b358556ba10",
+      "bytes": 6233
+    },
+    {
+      "path": "tests/v0107_query_compaction.test.mjs",
+      "sha256": "7c57066ab07cdd1ca903a366f70300f1f003374750007ad424d6f7bf34bca4c5",
+      "bytes": 2786
+    },
+    {
+      "path": "tests/v0117_research_integrity.test.mjs",
+      "sha256": "83db98adf52bf4fbcdb039d9c9199e65f556862781527730a4adeb0d706c2143",
+      "bytes": 5113
+    },
+    {
+      "path": "tests/v089_protocol_recovery.test.mjs",
+      "sha256": "cc860d39e37bb1ab83b0f97ceadfb30cab79cccb304ce67e919e5a1bffaf90d3",
+      "bytes": 3866
+    }
+  ]
+}

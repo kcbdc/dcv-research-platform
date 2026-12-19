@@ -69,7 +69,7 @@ export async function registerEvidence(env,projectId,{kind,impact_from=null,sour
     env.DB.prepare(`INSERT INTO evidence_events(id,project_id,evidence_revision,research_cycle,evidence_kind,impact_from,source,detail_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)`).bind(uid('evidence'),projectId,nextRevision,nextCycle,String(kind||'UNKNOWN'),impact,String(source||''),JSON.stringify(detail||{}),ts)
   ]);
   if(fullCycle){
-    await run(env.DB,`UPDATE jobs SET status='failed',last_error='superseded_by_evidence_revision',updated_at=? WHERE project_id=? AND status IN ('queued','running') AND type IN ('seed_candidates','compute_candidate','validate_project','fit_reviewer','recompute_project','finalize_recompute','approve_project','generate_report')`,[ts,projectId]);
+    await run(env.DB,`UPDATE jobs SET status='superseded',locked_at=NULL,last_error='superseded_by_evidence_revision',updated_at=? WHERE project_id=? AND status IN ('queued','running') AND type IN ('seed_candidates','compute_candidate','validate_project','fit_reviewer','recompute_project','finalize_recompute','approve_project','generate_report')`,[ts,projectId]);
   }
   // Human evidence reuses robust computation, but reviewer model + recompute must be refreshed.
   if(impact==='validate' && String(kind||'').toUpperCase()==='REVERIFICATION_REVIEW') await enqueueOnce(env,projectId,'validate_project',{},58,1);
@@ -130,7 +130,9 @@ export async function approvalGates(env,projectId){
     EXISTS(SELECT 1 FROM research_protocols rp WHERE rp.project_id=p.id AND rp.research_cycle=p.research_cycle LIMIT 1) protocol_ok,
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=p.id AND c.research_cycle=p.research_cycle AND c.status='confirmed_feasible' LIMIT 1) compute_ok,
     EXISTS(SELECT 1 FROM validations v JOIN design_candidates c ON c.id=v.candidate_id WHERE v.project_id=p.id AND c.research_cycle=p.research_cycle AND v.validation_type='robust' AND v.status='CONFIRM' LIMIT 1) robust_ok,
-    EXISTS(SELECT 1 FROM reviewer_models rm WHERE rm.project_id=p.id AND rm.research_cycle=p.research_cycle AND rm.evidence_revision=p.evidence_revision LIMIT 1) reviewer_ok,
+    EXISTS(SELECT 1 FROM reviewer_models rm WHERE rm.project_id=p.id AND rm.research_cycle=p.research_cycle AND rm.evidence_revision=p.evidence_revision AND COALESCE(json_extract(rm.model_json,'$.deployment_eligible'),1)=1 LIMIT 1) reviewer_ok,
+    EXISTS(SELECT 1 FROM reviewer_models rm WHERE rm.project_id=p.id AND rm.research_cycle=p.research_cycle AND rm.evidence_revision=p.evidence_revision LIMIT 1) reviewer_fitted,
+    (SELECT json_extract(rm.model_json,'$.performance_status') FROM reviewer_models rm WHERE rm.project_id=p.id AND rm.research_cycle=p.research_cycle AND rm.evidence_revision=p.evidence_revision ORDER BY version DESC LIMIT 1) reviewer_performance_status,
     EXISTS(SELECT 1 FROM validations v JOIN design_candidates c ON c.id=v.candidate_id WHERE v.project_id=p.id AND c.research_cycle=p.research_cycle AND v.evidence_revision=p.evidence_revision AND v.validation_type='human_recompute' AND v.status='CONFIRM' LIMIT 1) recompute_ok,
     EXISTS(SELECT 1 FROM approvals a WHERE a.project_id=p.id AND a.research_cycle=p.research_cycle AND a.evidence_revision=p.evidence_revision AND a.decision='SCIENTIFICALLY_APPROVED' AND a.stale_at IS NULL LIMIT 1) signoff_ok
     FROM projects p WHERE p.id=?`,[projectId]);
@@ -140,7 +142,7 @@ export async function approvalGates(env,projectId){
     {id:'G1',name:'Protocol Frozen',status:Number(g.protocol_ok)?'PASS':'WAIT'},
     {id:'G2',name:'Compute Confirmed',status:Number(g.compute_ok)?'PASS':'WAIT'},
     {id:'G3',name:'Robust Validation',status:Number(g.robust_ok)?'PASS':'WAIT'},
-    {id:'G4',name:'Human Validation',status:Number(g.reviewer_ok)?'PASS':'WAIT'},
+    {id:'G4',name:'Human Validation',status:Number(g.reviewer_ok)?'PASS':Number(g.reviewer_fitted)?(g.reviewer_performance_status==='FAIL'?'FAIL':'HOLD'):'WAIT'},
     {id:'G5',name:'Recompute Confirmed',status:Number(g.recompute_ok)?'PASS':'WAIT'},
     {id:'G6',name:'Scientific Sign-off',status:Number(g.signoff_ok)?'PASS':'WAIT'}
   ];

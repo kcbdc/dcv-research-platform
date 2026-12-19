@@ -1,4 +1,5 @@
-import {clusterBootstrapGrouped} from './reviewer.js';
+import {clusterBootstrapGrouped,clusterBootstrap} from './reviewer.js';
+import {readHumanAnalysis} from './human_analysis.js';
 import { all, one, latestReviewerFit } from './db.js';
 import { safeJson, hashString, APP_VERSION, nowIso } from './util.js';
 import { wilson } from './stats.js';
@@ -367,7 +368,17 @@ export async function buildThesisData(env, projectId) {
     FROM scoped
     GROUP BY eligible,ROUND(ai_confidence,2),participant_hash,protocol_current,legacy_untagged`,
     [projectId,humanProtocol,cycle,projectId,humanProtocol,cycle,humanFastMs,humanSlowMs,humanMainN,humanAttentionN,humanProtocol,cycle]);
-  const rvRows=humanGroups.filter(r=>Number(r.eligible)===1);
+  const humanAnalysis=await readHumanAnalysis(env,projectId);
+  const grouped=new Map();
+  for(const row of humanAnalysis.rows){
+    const key=row.participant_hash+'|'+row.ai_confidence;
+    const g=grouped.get(key)||{ph:row.participant_hash,confidence:row.ai_confidence,n:0,rt:0,appropriate:0,wrong_n:0,acc_w:0,correct_n:0,right_override:0,acc_c:0};
+    const c=Number(row.ai_correct)===1,a=Number(row.human_accept)===1;
+    g.n++;g.rt+=Number(row.response_ms||0);g.appropriate+=Number(c===a);
+    if(c){g.correct_n++;g.acc_c+=Number(a);g.right_override+=Number(!a);}else{g.wrong_n++;g.acc_w+=Number(a);}
+    grouped.set(key,g);
+  }
+  const rvRows=[...grouped.values()];
   const cumulativeParticipants=new Set(humanGroups.map(r=>r.ph).filter(p=>p && p!=='anonymous'));
   // Current-protocol participant count is intentionally broader than the publication-analysis
   // participant count. A participant enters this count after producing at least one eligible
@@ -390,7 +401,7 @@ export async function buildThesisData(env, projectId) {
   const reviewer = {
     n: N('n'), participants: N('participants'), protocol_participants:protocolParticipants.size, cumulative_participants:cumulativeParticipants.size, cumulative_trials:cumulativeTrials, excluded_trials:cumulativeTrials-N('n'), legacy_untagged_trials:legacyUntaggedTrials, exclusion_note:'현재 규약 대상 참가자 수와 주분석 적격 완료 참가자 수를 구분합니다. main_v2 본 실험 중 사전등록 품질기준을 모두 통과한 참가자/trial만 주 분석에 사용하며, 진행 중 참가자·legacy_v1·연습·주의확인·과속/지연 trial은 원자료로 보존하되 주 분석에서 제외합니다.',
     arr: ci(N('appropriate'), N('n')), false_accept: ci(N('wrong_accept'), N('wrong_n')), correct_override: ci(N('wrong_n') - N('wrong_accept'), N('wrong_n')), unnecessary_override: ci(N('right_override'), N('right_n')),
-    mean_rt_ms: r4(rvTot?.mean_rt), by_confidence: byConfidence, model: safeJson(rmodel?.model_json, null), model_version: rmodel?.version ?? null, model_current:!!rmodel&&Number(rmodel.research_cycle||0)===cycle&&Number(rmodel.evidence_revision||-1)===rev, model_evidence_revision:rmodel?.evidence_revision??null, cluster_bootstrap: safeJson(rmodel?.model_json, null)?.cluster_bootstrap || clusterBootstrapGrouped(rvRows),protocol:humanProtocol||'legacy',participant_distribution:[...rvRows.reduce((m,r)=>m.set(r.ph,(m.get(r.ph)||0)+Number(r.n)),new Map()).values()]
+    mean_rt_ms: r4(rvTot?.mean_rt), by_confidence: byConfidence, analysis_snapshot_id:humanAnalysis.id,analysis_frozen:humanAnalysis.frozen,analysis_scope:humanAnalysis.metadata, model: safeJson(rmodel?.model_json, null), model_version: rmodel?.version ?? null, model_current:!!rmodel&&Number(rmodel.research_cycle||0)===cycle&&Number(rmodel.evidence_revision||-1)===rev, model_evidence_revision:rmodel?.evidence_revision??null, cluster_bootstrap: humanAnalysis.frozen?safeJson(rmodel?.model_json, null)?.cluster_bootstrap:clusterBootstrap(humanAnalysis.rows),protocol:humanProtocol||'legacy',participant_distribution:[...rvRows.reduce((m,r)=>m.set(r.ph,(m.get(r.ph)||0)+Number(r.n)),new Map()).values()]
   };
 
   // 실증 패널

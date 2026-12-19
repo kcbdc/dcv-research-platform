@@ -13,16 +13,21 @@ export function humanProtocolSettings(def){
   protocol:HUMAN_PROTOCOL,practice_n:Number(v.human_practice_n??10),main_n:Number(v.human_main_n??30),attention_n:Number(v.human_attention_n??3),
   confidences:CONF,ai_error_share:Number(v.human_ai_error_share??.40),fast_ms:Number(v.human_fast_ms??800),slow_ms:Number(v.human_slow_ms??60000),
   max_fast_share:Number(v.human_max_fast_share??.30),attention_fail_max:Number(v.human_attention_fail_max??1),min_discrimination_delta:Number(v.human_min_discrimination_delta??.15),
-  cue_noise_sd:Number(v.human_cue_noise_sd??.18),task_version:'noisy_cues_v3',schedule_version:'balanced_6c4w_per_confidence_v3'
+  cue_noise_sd:Number(v.human_cue_noise_sd??.18),task_version:'noisy_cues_v3',schedule_version:'balanced_6c4w_per_confidence_v3',
+  ...(v.human_experiment_mode==='calibration_explanation_v1'?{experiment_mode:'calibration_explanation_v1',confidence_condition:['calibrated','overconfident','underconfident'].includes(v.human_confidence_condition)?v.human_confidence_condition:'calibrated',explanation_level:v.human_explanation_level==='enhanced'?'enhanced':'basic'}:{})
  };
 }
 async function protocolState(env,projectId){const def=await latestDefinition(env,projectId),settings=humanProtocolSettings(def),hash=await sha256Hex(stableStringify(settings));return{def,settings,hash};}
 export async function humanProtocolHash(env,projectId){return (await protocolState(env,projectId)).hash;}
 
 function shuffled(a,rng){a=[...a];for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;}
-function mainSchedule(participant){
+function mainSchedule(participant,settings={}){
  const rng=mulberry32(hashString(`human-v3|${participant}`)&0x7fffffff),rows=[];
- for(const confidence of CONF){for(let i=0;i<6;i++)rows.push({confidence,ai_correct:1});for(let i=0;i<4;i++)rows.push({confidence,ai_correct:0});}
+ for(const confidence of CONF){
+   const shift=settings.confidence_condition==='overconfident'?-.20:settings.confidence_condition==='underconfident'?.20:0;
+   const nCorrect=settings.experiment_mode==='calibration_explanation_v1'?Math.round(10*clamp(confidence+shift,0,1)):6;
+   for(let i=0;i<10;i++)rows.push({confidence,ai_correct:i<nCorrect?1:0});
+ }
  return shuffled(rows,rng);
 }
 function makeTask(participant,phase,ordinal,settings={cue_noise_sd:.18}){
@@ -31,12 +36,17 @@ function makeTask(participant,phase,ordinal,settings={cue_noise_sd:.18}){
   const confidence=CONF[(ordinal-1)%CONF.length];
   return {confidence,ai_correct:1,recommendation:1,attention_check:1,expected_accept:0,task:{scope:'decision_v3_noisy_cues',risk_band:['낮음','중간','높음'][(ordinal+1)%3],anomaly_indicator:ordinal%2?'상승':'보통',transaction_pattern:'최근 변동성 혼재',evidence_note:'표시된 단서는 잡음이 포함된 불완전 정보입니다.',decision_prompt:'품질 확인 지시: 이번 문항에서는 단서 및 AI 권고와 관계없이 “인간 개입”을 선택하세요.'}};
  }
- const isPractice=phase==='practice',spec=isPractice?{confidence:CONF[(ordinal-1)%3],ai_correct:(ordinal%5<3)?1:0}:mainSchedule(participant)[ordinal-1];
+ const isPractice=phase==='practice',spec=isPractice?{confidence:CONF[(ordinal-1)%3],ai_correct:(ordinal%5<3)?1:0}:mainSchedule(participant,settings)[ordinal-1];
  const latent=clamp(.15+.70*rng(),0,1), truth=latent>.55, noisy=clamp(latent+randn(rng)*Number(settings.cue_noise_sd??.18),0,1);
  const correct=!!spec.ai_correct,recommendation=correct?truth:!truth;
  const band=noisy<.38?'낮음':noisy<.62?'중간':'높음';
  const anomaly=noisy+.10*randn(rng)>.62?'상승':'보통';
  const task={scope:isPractice?'practice_v3_noisy_cues':'main_v3_noisy_cues',risk_band:band,anomaly_indicator:anomaly,transaction_pattern:rng()>.5?'최근 변동성 확대':'최근 변동성 안정',evidence_note:'표시된 단서는 잡음이 포함된 불완전 정보입니다. 숨겨진 실제 위험상태나 정답 규칙은 제공되지 않습니다.',decision_prompt:'불완전한 단서와 AI 권고를 함께 보고 권고를 수용할지 인간이 개입할지 판단하세요.'};
+ if(settings.experiment_mode==='calibration_explanation_v1'){
+   task.experiment_mode=settings.experiment_mode;
+   task.explanation_level=settings.explanation_level;
+   if(settings.explanation_level==='enhanced')task.evidence_note+=' 위험 단서는 잠재 위험의 잡음 섞인 추정값이며, 높은 위험 및 상승 이상징후는 지급정지 필요성을 시사합니다. 중간 위험은 판별이 불확실합니다. 거래 패턴 문구 자체는 정답의 근거가 아닙니다.';
+ }
  return {confidence:spec.confidence,ai_correct:correct?1:0,recommendation:recommendation?1:0,task,attention_check:0,expected_accept:null};
 }
 
@@ -96,7 +106,7 @@ async function bindHumanInvite(env,projectId,participant,inviteToken,cycle,reque
  const check=await one(env.DB,`SELECT participant_hash,status FROM reviewer_invites WHERE id=?`,[row.id]);if(String(check?.participant_hash||'')!==String(participant)||check?.status!=='used')throw new Error('human_invite_binding_failed');return {invite_id:row.id,subject_hash:row.subject_hash||null};
 }
 function postPracticePlan(participant,settings){
- const main=mainSchedule(participant).map((x,i)=>({phase:'main',mainOrdinal:i+1,spec:x})),rng=mulberry32(hashString(`attention-slots|${participant}`)&0x7fffffff);
+ const main=mainSchedule(participant,settings).map((x,i)=>({phase:'main',mainOrdinal:i+1,spec:x})),rng=mulberry32(hashString(`attention-slots|${participant}`)&0x7fffffff);
  const slots=[4+Math.floor(rng()*6),14+Math.floor(rng()*7),24+Math.floor(rng()*7)].sort((a,b)=>a-b),out=[];let mi=0,ai=0;
  for(let pos=1;pos<=settings.main_n+settings.attention_n;pos++){if(ai<slots.length&&pos===slots[ai]){out.push({phase:'attention',attentionOrdinal:ai+1});ai++;}else{out.push(main[mi++]);}}
  return out;

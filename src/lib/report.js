@@ -7,6 +7,7 @@ import { figureCatalog } from '../../public/figures.js';
 import { buildModelSection, MODEL_MARKER } from '../../public/model.js';
 
 const f = (v, d = 3) => (v == null || v === '' || !Number.isFinite(Number(v))) ? '-' : Number(v).toFixed(d);
+const r4 = v => (v == null || !Number.isFinite(Number(v))) ? null : Math.round(Number(v) * 10000) / 10000; // thesis.js의 r4와 동일(해당 모듈은 export하지 않음)
 const pct = (v, d = 1) => (v == null || !Number.isFinite(Number(v))) ? '-' : `${(Number(v) * 100).toFixed(d)}%`;
 const cip = o => (!o || !o.n) ? '-' : `${pct(o.p)} [${pct(o.lo)}, ${pct(o.hi)}] (${o.k}/${o.n})`;
 const cleanTex = s => String(s ?? '').replace(/\\\((.*?)\\\)/g, '$1').replace(/\\sigma/g, 'σ').replace(/\\alpha/g, 'α').replace(/\\tau/g, 'τ').replace(/\\delta/g, 'δ').replace(/\\([A-Za-z]+)/g, '$1');

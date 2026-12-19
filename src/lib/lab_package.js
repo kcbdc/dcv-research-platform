@@ -7,9 +7,10 @@ import {nowIso,sha256Hex,safeJson} from './util.js';
 const label={abstract:'Abstract',introduction:'Introduction',related_work:'Related literature',methods:'Methods',results:'Results',discussion:'Discussion',conclusion:'Conclusion'};
 const table=(heads,rows)=>`| ${heads.join(' | ')} |\n| ${heads.map(()=>'---').join(' | ')} |\n${rows.map(r=>'| '+r.map(v=>String(v??'Not available').replace(/\|/g,'/').replace(/\n/g,' ')).join(' | ')+' |').join('\n')}`;
 const csv=rows=>{if(!rows.length)return '';const keys=Object.keys(rows[0]);const cell=v=>'"'+String(typeof v==='object'?JSON.stringify(v):v??'').replaceAll('"','""')+'"';return '\uFEFF'+[keys.map(cell).join(','),...rows.map(r=>keys.map(k=>cell(r[k])).join(','))].join('\n');};
-export function labReadiness(campaign,snapshot,documents,sources,journals,taskReviews=[],replication=null){
+export function labReadiness(campaign,snapshot,documents,sources,journals,taskReviews=[],replication=null,substantive=null){
  const config=safeJson(campaign.config_json),docs=new Map(documents.map(d=>[d.section,d]));
  const blockers=[...(snapshot.diagnostics?.blockers||[])];
+ if(snapshot.schema==='DCV-LAB-EVIDENCE-5'&&substantive?.decision!=='PASS')blockers.push('AI prose remains an unverified draft; independent claim-level substantive review required');
  const journal=journalAssessment(journals,config.metric_years,config.target_journal);
  if(!journal.eligible)blockers.push('Official three-year journal eligibility evidence missing or below threshold');
  if(!config.target_journal)blockers.push('Target journal not selected');
@@ -27,7 +28,7 @@ export function labReadiness(campaign,snapshot,documents,sources,journals,taskRe
  for(const review of taskReviews){const output=safeJson(review.output_json);if(output.blockers?.length)blockers.push(...output.blockers.map(b=>`${review.role_id}: ${b}`));}
  if(Number(campaign.failed_tasks||0)>0)blockers.push('Campaign contains exhausted task failures');
  return {status:blockers.length?'DRAFT_REQUIRES_REVIEW':'INTERNAL_REVIEW_COMPLETE',blockers:[...new Set(blockers)],word_count:words,journal,replication:replayVerified?replication:null,
-  acceptance:'Not submitted; journal acceptance is an external editorial decision',human_signoff_required:true};
+  acceptance:'Not submitted; journal acceptance is an external editorial decision',substantive_review:substantive,human_signoff_required:true};
 }
 const REPRO_SCRIPT=`import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -44,13 +45,14 @@ if(snapshot.episodes.length>=6){const fit=fitReducedForm(snapshot.episodes);asse
 const h=snapshot.human;if(Number(h.n)>0)assert.deepEqual(wilson(Number(h.appropriate||0),Number(h.n)),snapshot.diagnostics.human.appropriate_reliance,'Human interval mismatch');
 console.log(JSON.stringify({ok:true,scope:'hash, materialized candidate total, bounded evidence samples, OLS and human Wilson interval',full_seed_replay:false},null,2));
 `;
-export async function buildLabPackage(campaign,snapshot,documents,sources,journals,reviews=[],replication=null){
+export async function buildLabPackage(campaign,snapshot,documents,sources,journals,reviews=[],replication=null,substantive=null){
  const config=safeJson(campaign.config_json),docs=new Map(documents.map(d=>[d.section,d.markdown]));
- const readiness=labReadiness(campaign,snapshot,documents,sources,journals,reviews,replication);
+ const readiness=labReadiness(campaign,snapshot,documents,sources,journals,reviews,replication,substantive);
  const title=campaign.title,notice=`Package status: ${readiness.status}. Generated ${nowIso()}.\n\nThis is an AI-assisted research draft. Real authors must verify every claim, citation, ethics declaration and journal requirement before submission. Journal acceptance has not been obtained.\n\n`;
  const references=sources.map(s=>`${(safeJson(s.authors_json,[])||s.authors||[]).join(', ')} (${s.published_year||'n.d.'}). ${s.title}. ${s.journal||''}. https://doi.org/${s.doi}`).join('\n\n');
  const replaceCitations=md=>String(md).replace(/\[SRC:([^\]]+)\]/g,(_,doi)=>`(https://doi.org/${doi})`);
  let manuscript=`# ${title}\n\n`+MANUSCRIPT_SECTIONS.map(k=>`## ${label[k]}\n\n${replaceCitations(docs.get(k)||'This section has not yet passed the research workflow.')}\n`).join('\n');
+ if(snapshot.claims)manuscript+='\n## Registered evidence values (server-generated)\n\n'+table(['Key','Value','Source','Scope'],Object.entries(snapshot.claims).map(([k,v])=>[k,v.value,v.source,v.scope]))+'\n';
  const entries=Object.entries(snapshot.diagnostics.counts),image=await labBarPng(entries.map(([,v])=>v));
  manuscript+=`\n## Auditable results summary\n\n${table(['Candidate classification','Count'],entries)}\n\n![Candidate classifications](figures/candidate_classifications.png)\n\nFigure 1. Candidate counts in the frozen project snapshot. Bars follow the table order above. These are model-conditional classifications, not observed treatment effects.\n\n## References\n\n${references}`;
  const images={candidate_classifications:{data:image,w:640,h:240}};

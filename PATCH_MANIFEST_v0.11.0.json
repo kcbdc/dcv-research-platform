@@ -1,0 +1,31 @@
+{
+  "version": "0.11.0",
+  "requires": "0.10.18",
+  "kind": "changed_files_only",
+  "test_summary": {
+    "total": 399,
+    "pass": 399,
+    "fail": 0
+  },
+  "files": {
+    "package.json": "adf0edfbd6551aad2ef280a549fd5e196d1af6495652651ce59cbba78af56f6c",
+    "wrangler.jsonc": "62f8ba5400403aaaa5310d9764625d737862801d402bb0b4b549d079a98cd3de",
+    "package-lock.json": "b67efe893919134777f28d91a606d83fe6b22bcf22b3c772852b76720c4e794e",
+    "PATCH_NOTES_v0.11.0.md": "bd0e51d1df342fe5102cdec09160643118b930e214c60856ed3b9d381d007734",
+    "CHANGELOG.md": "9ca7dabc395483ceee049afe9d684d6d0cbb3eceefe634780b61557b649a9313",
+    "migrations/0045_lab_research_integrity.sql": "2c416175079b9dfb2e47247f3a8fd16c3c94aeefb067837a8b3e3c53fc5bdaac",
+    "public/index.html": "d8efd958da455fa2de7c4d444c54c9101a54ff324302188caa719e2122ceaa7a",
+    "public/lab.js": "f42b71a2df0794d092915aef35cc913a96019ae84a7ca8d24854ba29c99a5865",
+    "scripts/actions-runner.mjs": "fc3b0d157ec02b9ef89597f612c868236486e78133f6e7ae2d3dfa9e363a7b32",
+    "tests/lab.test.mjs": "1e7e6a245d4c5757af04686861767b17d96f8957478de787b1965d501c75727a",
+    "tests/v0110_lab_research.test.mjs": "591f445b157c963e83d268fb8e808169139dee53fadb239a9aba8dde463da5bd",
+    "tests/v095_chart_lab_d1.test.mjs": "b34f1f0c7222e3c2d1b0744363c0f7ccc86cddf19a607708256b358681d474d6",
+    "src/lib/lab_policy.js": "54eedbdeb4bd33aff316c5770be381ccc640762c9b7832f806d2df9b42fe1fce",
+    "src/lib/lab_package.js": "352f1b9a0efd0b6a29e5b0dddbbd9b03274e6364684d655029e44ae3a38508d1",
+    "src/lib/lab_code_bundle.js": "ec5547ed6bfc756e284d2b9a4737324783eb835bf12c8fe09e3b281a9b8c7a2e",
+    "src/lib/util.js": "2fe6bd57ab9be5a00db7157ee22a0fecbe7370ba6adec381482e2c55804544b9",
+    "src/lib/lab.js": "d6004b320895a8468790e0a21db2f8e1fc4c7de128b87de10010bdbb68090653",
+    "src/lib/lab_research.js": "cc14308e46b7c8eb0501d3d3978fc236374bd6600a2428a0d6c438975ba03cf8",
+    "src/lib/lab_evidence.js": "ffcf3a459eaf179ad4288ef97fe8054e317acf1b3ced852e8685e3fae69a0e7d"
+  }
+}

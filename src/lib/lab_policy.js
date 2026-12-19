@@ -71,5 +71,5 @@ export function validateLabOutput(output,role,sources){
  if(role.id==='writer'&&/[가-힣]/.test(output.markdown))throw new Error('Manuscript sections must be English');
  return {summary:output.summary.slice(0,1800),findings:Array.isArray(output.findings)?output.findings.slice(0,12):[],
   blockers:Array.isArray(output.blockers)?output.blockers.slice(0,12).map(String):[],recommendations:Array.isArray(output.recommendations)?output.recommendations.slice(0,12).map(String):[],
-  markdown:typeof output.markdown==='string'?output.markdown.slice(0,18000):'',documents:role.id==='leader'&&output.documents&&typeof output.documents==='object'?output.documents:{}};
+  objections:Array.isArray(output.objections)?output.objections.slice(0,5).filter(x=>x&&typeof x.work_key==='string'&&typeof x.reason==='string').map(x=>({work_key:x.work_key.slice(0,50),reason:x.reason.slice(0,1000)})):[],markdown:role.id==='writer'&&typeof output.markdown==='string'?output.markdown.slice(0,18000):'',documents:role.id==='leader'&&output.documents&&typeof output.documents==='object'?output.documents:{}};
 }

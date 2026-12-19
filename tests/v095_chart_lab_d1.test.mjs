@@ -17,12 +17,15 @@ test('region chart reserves a real bottom safe area for x-axis labels',()=>{
 });
 
 test('research lab snapshot uses materialized cycle stats and bounded evidence samples',()=>{
-  assert.match(labEvidence,/DCV-LAB-EVIDENCE-4/);
+  assert.match(labEvidence,/DCV-LAB-EVIDENCE-5/);
   assert.match(labEvidence,/LEFT JOIN project_cycle_stats/);
   assert.match(labEvidence,/LIMIT 40/);
   assert.match(labEvidence,/LIMIT 240/);
   assert.doesNotMatch(labEvidence,/p\.updated_at\]\.join/);
-  assert.match(labEvidence,/WITH done AS/);
+  assert.doesNotMatch(labEvidence,/WITH done AS/);
+  assert.match(labEvidence,/readLabResearch\(env,p\)/);
+  const research=fs.readFileSync(new URL('../src/lib/lab_research.js',import.meta.url),'utf8');
+  assert.match(research,/readHumanAnalysis\(env,id/);
 });
 
 test('lab polling can return 304 after one cheap campaign probe and does not reload review every render',()=>{

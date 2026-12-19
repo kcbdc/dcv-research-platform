@@ -1,3 +1,10 @@
+## v0.11.0 — AI research lab integrity
+- Integrate common human analysis, independent H1–H8 simulation results and research verdicts into lab evidence.
+- Evidence-linked quantitative tokens, narrative quarantine, substantive review tied to exact document and evidence hashes.
+- Evidence-driven work registry, explicit computation requests and objection lifecycle.
+- Repair campaign cursor and failed tasks without rewriting completed history; separate package rebuild; observable lease transitions.
+- Preserve legacy editorial schedule for compatibility; no claim of fully autonomous independent research or policy approval.
+
 ## v0.10.18 — Parallel human-boundary research
 - Independent immutable input snapshots, registered H1–H8 simulation extensions and conditional human-model attachment.
 - Finite-grid feasible-region bounds, simultaneous episode intervals, preregistered contrasts and read-only reports.

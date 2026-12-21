@@ -21,6 +21,10 @@ jobs:
         with:
           node-version: '24'
           cache: 'npm'
+      - name: Verify checked-out release
+        run: |
+          git rev-parse HEAD
+          node --input-type=module -e "import { APP_VERSION } from './src/lib/util.js'; import fs from 'node:fs'; const v=JSON.parse(fs.readFileSync('package.json','utf8')).version; console.log('DCV release: '+APP_VERSION); if(v!==APP_VERSION)process.exit(1)"
       - name: Reconcile legacy D1 migration ledger
         run: node scripts/reconcile-d1-migrations.mjs
         env:
@@ -35,6 +39,7 @@ jobs:
       - name: Compute and resume research jobs
         run: node scripts/actions-runner.mjs
         env:
+          DCV_DIAG_ON_STALL: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
           DCV_RUNNER_SECONDS: ${{ vars.DCV_RUNNER_SECONDS || '840' }}
           DCV_RUNNER_MAX_JOBS: ${{ vars.DCV_RUNNER_MAX_JOBS || '30' }}
           DCV_RUNNER_MAX_CALLS: ${{ vars.DCV_RUNNER_MAX_CALLS || '900' }}

@@ -257,12 +257,13 @@ async function api(request,env,ctx=null){
         }
       }
       regretMeta.evidence_available=regretMeta.scenario_count>0;if(!regretMeta.evidence_available)counts.min_regret=null;
-      const [appRes,staleRes,reviewerRes,jobsRes,scenarioRes]=await env.DB.batch([
+      const [appRes,staleRes,reviewerRes,jobsRes,scenarioRes,fitRes]=await env.DB.batch([
         env.DB.prepare(`SELECT * FROM approvals WHERE project_id=? AND research_cycle=? AND evidence_revision=? AND stale_at IS NULL ORDER BY created_at DESC LIMIT 1`).bind(projectId,cycle,rev),
         env.DB.prepare(`SELECT * FROM approvals WHERE project_id=? AND stale_at IS NOT NULL ORDER BY stale_at DESC LIMIT 1`).bind(projectId),
         env.DB.prepare(`SELECT model_json,version,created_at FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? ORDER BY version DESC LIMIT 1`).bind(projectId,cycle,rev),
         env.DB.prepare(`SELECT type,status,attempts,last_error,created_at,updated_at FROM jobs WHERE project_id=? ORDER BY created_at DESC LIMIT 20`).bind(projectId),
-        env.DB.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN scenario_type='historical' THEN 1 ELSE 0 END) historical,SUM(CASE WHEN scenario_type='adversarial' THEN 1 ELSE 0 END) adversarial FROM scenarios WHERE project_id=?`).bind(projectId)
+        env.DB.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN scenario_type='historical' THEN 1 ELSE 0 END) historical,SUM(CASE WHEN scenario_type='adversarial' THEN 1 ELSE 0 END) adversarial FROM scenarios WHERE project_id=?`).bind(projectId),
+        env.DB.prepare(`SELECT type,status,attempts,last_error,created_at,updated_at,run_after FROM jobs WHERE project_id=? AND type='fit_reviewer' ORDER BY created_at DESC LIMIT 1`).bind(projectId)
       ]);
       const app=appRes?.results?.[0]||null,staleApproval=staleRes?.results?.[0]||null,reviewer=reviewerRes?.results?.[0]||null,jobs=jobsRes?.results||[],scenarios=scenarioRes?.results?.[0]||null;
       // Self-heal only when the data already fetched for the UI proves a heavy job is stranded.
@@ -277,7 +278,7 @@ async function api(request,env,ctx=null){
         empiricalReadiness(env,projectId),latestProtocol(env,projectId),approvalGates(env,projectId),humanStats(env,projectId,cycle,humanProtocol,{},{publication:false})
       ]);
 
-      return json({project:p,definition:def?{...def,gate:safeJson(def.gate_json,{}),content:safeJson(def.content_json,{}),ai:safeJson(def.ai_note,{})}:null,measurement:meas?{...meas,metrics:safeJson(meas.metrics_json,{}),quality:safeJson(meas.quality_json,{})}:null,candidates:{...counts,regret_meta:regretMeta},approval:app?{...app,basis:safeJson(app.basis_json,{})}:null,stale_approval:staleApproval?{...staleApproval,basis:safeJson(staleApproval.basis_json,{})}:null,approval_gates:gates,reviewer:reviewer?{...reviewer,model:safeJson(reviewer.model_json,{})}:null,jobs,runs,scenarios,human_reviews:Number(human?.observations||0),human_participants:Number(human?.participants||0),human_eligible_participants:Number(human?.eligible_participants||0),human_historical_completed_participants:Number(human?.historical_completed_participants||0),human_carried_forward_participants:Number(human?.carried_forward_participants||0),human_participant_roster_display:Number(human?.participant_roster_display||0),empirical,protocol});
+      return json({project:p,definition:def?{...def,gate:safeJson(def.gate_json,{}),content:safeJson(def.content_json,{}),ai:safeJson(def.ai_note,{})}:null,measurement:meas?{...meas,metrics:safeJson(meas.metrics_json,{}),quality:safeJson(meas.quality_json,{})}:null,candidates:{...counts,regret_meta:regretMeta},approval:app?{...app,basis:safeJson(app.basis_json,{})}:null,stale_approval:staleApproval?{...staleApproval,basis:safeJson(staleApproval.basis_json,{})}:null,approval_gates:gates,reviewer:reviewer?{...reviewer,model:safeJson(reviewer.model_json,{})}:null,reviewer_fit_job:fitRes?.results?.[0]||null,jobs,runs,scenarios,human_reviews:Number(human?.observations||0),human_participants:Number(human?.participants||0),human_eligible_participants:Number(human?.eligible_participants||0),human_historical_completed_participants:Number(human?.historical_completed_participants||0),human_carried_forward_participants:Number(human?.carried_forward_participants||0),human_participant_roster_display:Number(human?.participant_roster_display||0),empirical,protocol});
     }
     if(parts[3]==='run' && method==='POST'){ await run(env.DB,`UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?`,[projectId]); if(env.COMPUTE_EXECUTOR==='github-actions'){await enqueueOnce(env,projectId,'advance_project',{},98);return json({status:'queued',transport:'github-actions'});} const r=await advanceProject(env,projectId); const recovery=env.COMPUTE_EXECUTOR==='hybrid'?await recoverHybridStall(env,{reason:'manual_project_run'}):null; return json({advance:r,recovery,transport:env.COMPUTE_EXECUTOR==='hybrid'?'hybrid-self-heal':env.CDRS_QUEUE?'cloudflare-queue':'d1-fallback'}); }
     if(parts[3]==='sources' && method==='GET'){ return json({sources:await all(env.DB,`SELECT * FROM data_sources WHERE project_id=? ORDER BY created_at DESC`,[projectId])}); }
@@ -468,7 +469,18 @@ export default {
     if(url.pathname.startsWith('/api/')) return api(request,env,ctx);
     return env.ASSETS.fetch(request);
   },
-  async scheduled(controller,env,ctx){ ctx.waitUntil((async()=>{ await Promise.allSettled([scheduleLab(env), (async()=>{await scheduleAll(env,{process:false}); await processFastLane(env,{rounds:3}); await recoverHybridStall(env,{reason:'worker_cron'});})()]); if(new Date(controller.scheduledTime||Date.now()).getUTCMinutes()%5===0)await collectOfficialInline(env,{limit:2}).catch(()=>null); })()); },
+  async scheduled(controller,env,ctx){ ctx.waitUntil((async()=>{
+    const report=(stage,error)=>console.error(JSON.stringify({stage,code:error?.code||'scheduled_error',name:error?.name||'Error'}));
+    // Independent lanes: a scheduler failure must not suppress the GitHub wake-up, and LAB/network
+    // exceptions cannot prevent the next research queue heartbeat.
+    const lanes=await Promise.allSettled([scheduleLab(env),(async()=>{
+      try{await scheduleAll(env,{process:false});}catch(e){report('schedule_all',e);}
+      try{await processFastLane(env,{rounds:3});}catch(e){report('fast_lane',e);}
+      try{await recoverHybridStall(env,{reason:'worker_cron'});}catch(e){report('hybrid_dispatch',e);}
+    })()]);
+    if(lanes[0].status==='rejected')report('lab_tick',lanes[0].reason);
+    if(new Date(controller.scheduledTime||Date.now()).getUTCMinutes()%5===0)await collectOfficialInline(env,{limit:2}).catch(e=>report('official_collection',e));
+  })()); },
   async queue(batch,env,ctx){
     for(const message of batch.messages){
       try{ const out=await processJobs(env); if(!out.length&&String(env.COMPUTE_EXECUTOR||'')==='hybrid')await recoverHybridStall(env,{reason:'queue_wake'}); message.ack(); }

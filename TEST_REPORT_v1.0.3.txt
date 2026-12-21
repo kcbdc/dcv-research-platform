@@ -1,0 +1,6 @@
+DCV Research Platform v1.0.3 / local regression
+Full test run: node --test --test-concurrency=2 tests/*.test.mjs
+429 tests, 429 pass, 0 fail.
+New targeted tests: 5 pass (exact SQLite query plans; evidence revision & Human verdict semantics; production queue ownership; 141/11/40 + 120 failed advance + matrix-only queue; idempotent hot index repair).
+Prior targeted tests: 53 pass.
+No production database access or deployment. Actual remote D1 rows-read volume must be verified after deployment.

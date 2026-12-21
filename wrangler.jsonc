@@ -35,6 +35,7 @@
     "LAB_AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "SIM_BATCH_SIZE": "180",
     "COMPUTE_EXECUTOR": "hybrid",
+    "CORE_PIPELINE_ON_ACTIONS": "true",
     "GITHUB_OWNER": "kcbcdc",
     "GITHUB_REPO": "dcv-research-platform",
     "GITHUB_WORKFLOW": "dcv-research.yml",

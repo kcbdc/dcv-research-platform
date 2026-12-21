@@ -38,7 +38,7 @@ test('migration covers participant DISTINCT hot path without JSON expression sca
 test('project detail coalesces independent reads into D1 batches and overlaps derived gates',()=>{
   const detail=index.slice(index.indexOf("if(parts.length===3 && method==='GET')"),index.indexOf("if(parts[3]==='run' && method==='POST')"));
   assert.match(detail,/const \[pRes,defRes,measRes\]=await env\.DB\.batch/);
-  assert.match(detail,/const \[appRes,staleRes,reviewerRes,jobsRes,scenarioRes\]=await env\.DB\.batch/);
+  assert.match(detail,/const \[appRes,staleRes,reviewerRes,jobsRes,scenarioRes,fitRes\]=await env\.DB\.batch/);
   assert.match(detail,/Promise\.all\(\[\s*empiricalReadiness/);
 });
 

@@ -5,9 +5,9 @@ import {freezeStoppingRule} from './lib/research_followup.js';
 import {researchDashboard} from './lib/research_decision.js';
 import {applyRedesign,applyBalancedRedesign} from './lib/redesign.js';
 import {createHumanTrial,recordHumanTrial,submitHumanQuiz,verifyHumanSession,issueHumanInvite,loginHumanInvite,LEGACY_PROTOCOL} from './lib/human_trials.js';
-import { json, nowIso, uid, safeJson } from './lib/util.js';
+import { json, nowIso, uid, safeJson, APP_VERSION } from './lib/util.js';
 import { requireAdmin, routeAccessClass } from './lib/auth.js';
-import { all, one, run, enqueue, enqueueOnce, audit } from './lib/db.js';
+import { all, one, run, enqueue, enqueueOnce, audit, corePipelineOnActions } from './lib/db.js';
 import { bust } from './lib/memo.js';
 import { processJobs, processFastLane, scheduleAll, advanceProject, sweepDueDurable } from './lib/orchestrator.js';
 import { dispatchGithubActionsIfNeeded, githubRunnerStatus } from './lib/github_dispatch.js';
@@ -48,6 +48,7 @@ export async function recoverHybridStall(env,{reason='self_heal'}={}){
   if(!status.heavy_due) return {status:'no_heavy_work',runner:status};
   if(status.runner_active) return {status:'runner_active',runner:status};
   const dispatch=await dispatchGithubActionsIfNeeded(env,{reason});
+  if(corePipelineOnActions(env))return {status:'dispatch_only',dispatch,runner:status};
   const oldestMs=status.oldest_heavy_job?Date.parse(status.oldest_heavy_job):NaN;
   const ageSeconds=Number.isFinite(oldestMs)?Math.max(0,Math.floor((Date.now()-oldestMs)/1000)):0;
   const hardFailure=['not_configured','dispatch_failed','dispatch_network_error'].includes(dispatch?.status);
@@ -174,7 +175,7 @@ async function compatibleProjectList(env,pcols=null){
 
 async function api(request,env,ctx=null){
   const url=new URL(request.url), parts=pathParts(request.url), method=request.method.toUpperCase();
-  if(url.pathname==='/api/health') return json({ok:true,app:env.APP_NAME||'DCV Research Platform',time:nowIso()});
+  if(url.pathname==='/api/health') return json({ok:true,app:env.APP_NAME||'DCV Research Platform',version:APP_VERSION,core_pipeline:corePipelineOnActions(env)?'github-actions':String(env.COMPUTE_EXECUTOR||'cloudflare'),time:nowIso()});
   const access=routeAccessClass(parts,method);
 
   if(parts[0]==='api'&&parts[1]==='human-login'&&method==='POST'){
@@ -280,7 +281,7 @@ async function api(request,env,ctx=null){
 
       return json({project:p,definition:def?{...def,gate:safeJson(def.gate_json,{}),content:safeJson(def.content_json,{}),ai:safeJson(def.ai_note,{})}:null,measurement:meas?{...meas,metrics:safeJson(meas.metrics_json,{}),quality:safeJson(meas.quality_json,{})}:null,candidates:{...counts,regret_meta:regretMeta},approval:app?{...app,basis:safeJson(app.basis_json,{})}:null,stale_approval:staleApproval?{...staleApproval,basis:safeJson(staleApproval.basis_json,{})}:null,approval_gates:gates,reviewer:reviewer?{...reviewer,model:safeJson(reviewer.model_json,{})}:null,reviewer_fit_job:fitRes?.results?.[0]||null,jobs,runs,scenarios,human_reviews:Number(human?.observations||0),human_participants:Number(human?.participants||0),human_eligible_participants:Number(human?.eligible_participants||0),human_historical_completed_participants:Number(human?.historical_completed_participants||0),human_carried_forward_participants:Number(human?.carried_forward_participants||0),human_participant_roster_display:Number(human?.participant_roster_display||0),empirical,protocol});
     }
-    if(parts[3]==='run' && method==='POST'){ await run(env.DB,`UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?`,[projectId]); if(env.COMPUTE_EXECUTOR==='github-actions'){await enqueueOnce(env,projectId,'advance_project',{},98);return json({status:'queued',transport:'github-actions'});} const r=await advanceProject(env,projectId); const recovery=env.COMPUTE_EXECUTOR==='hybrid'?await recoverHybridStall(env,{reason:'manual_project_run'}):null; return json({advance:r,recovery,transport:env.COMPUTE_EXECUTOR==='hybrid'?'hybrid-self-heal':env.CDRS_QUEUE?'cloudflare-queue':'d1-fallback'}); }
+    if(parts[3]==='run' && method==='POST'){ await run(env.DB,`UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?`,[projectId]); if(env.COMPUTE_EXECUTOR==='github-actions'||corePipelineOnActions(env)){await enqueueOnce(env,projectId,'advance_project',{},98);return json({status:'queued',transport:'github-actions'});} const r=await advanceProject(env,projectId); const recovery=env.COMPUTE_EXECUTOR==='hybrid'?await recoverHybridStall(env,{reason:'manual_project_run'}):null; return json({advance:r,recovery,transport:env.COMPUTE_EXECUTOR==='hybrid'?'hybrid-self-heal':env.CDRS_QUEUE?'cloudflare-queue':'d1-fallback'}); }
     if(parts[3]==='sources' && method==='GET'){ return json({sources:await all(env.DB,`SELECT * FROM data_sources WHERE project_id=? ORDER BY created_at DESC`,[projectId])}); }
     if(parts[3]==='official-sources' && parts[4]==='status' && method==='GET'){ return json(await officialSourceStatus(env,projectId)); }
     if(parts[3]==='official-sources' && parts[4]==='enable' && method==='POST'){ const b=await bodyJson(request); const ids=Array.isArray(b.connector_ids)?b.connector_ids:[b.connector_id].filter(Boolean); const out=[]; for(const id of ids) out.push({connector_id:id,...await enableOfficialConnector(env,projectId,id,(b.configs||{})[id]||b.config||{})}); await enqueueOnce(env,projectId,'collect_project',{refresh:true,official_enable:true},20,1); return json({enabled:out,status:await officialSourceStatus(env,projectId),collection:'queued'},201); }

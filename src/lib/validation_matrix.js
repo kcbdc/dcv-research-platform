@@ -77,7 +77,6 @@ function overall(row){
   if(xs.length)return 'PARTIAL';
   return 'NA';
 }
-function latestByCandidate(rows){const m=new Map();for(const r of rows)if(!m.has(`${r.candidate_id}|${r.phase}`))m.set(`${r.candidate_id}|${r.phase}`,r);return m;}
 // Candidates whose cached matrix row is missing, older than their newest run/human verdict, or built by
 // older rules. Pure SQL plus the small detail_json of cached rows; no result_json is read here.
 export async function staleMatrixCandidates(env,projectId,{cycle=null,rev=null,rows=null}={}){
@@ -87,8 +86,9 @@ export async function staleMatrixCandidates(env,projectId,{cycle=null,rev=null,r
   const staleRows=await all(env.DB,`SELECT c.id FROM design_candidates c
     LEFT JOIN candidate_validation_matrix m ON m.project_id=c.project_id AND m.candidate_id=c.id AND m.research_cycle=? AND m.evidence_revision=?
     WHERE c.project_id=? AND c.research_cycle=? AND (m.candidate_id IS NULL
-      OR EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND (r.phase='confirmation' OR (r.evidence_revision=? AND r.phase IN ('historical','stress','external'))) AND r.created_at>m.updated_at)
-      OR EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') AND v.created_at>m.updated_at)
+      OR EXISTS(SELECT 1 FROM simulation_runs r INDEXED BY idx_runs_project_candidate_phase_created WHERE r.project_id=c.project_id AND r.candidate_id=c.id AND r.phase='confirmation' AND r.created_at>m.updated_at)
+      OR EXISTS(SELECT 1 FROM simulation_runs r INDEXED BY idx_runs_project_revision_phase WHERE r.project_id=c.project_id AND r.candidate_id=c.id AND r.evidence_revision=? AND r.phase IN ('historical','stress','external') AND r.created_at>m.updated_at)
+      OR EXISTS(SELECT 1 FROM validations v INDEXED BY idx_validations_candidate_revision_type_created WHERE v.project_id=c.project_id AND v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') AND v.created_at>m.updated_at)
       OR (m.synthetic_status='PASS' AND EXISTS(SELECT 1 FROM reviewer_models rm WHERE rm.project_id=c.project_id AND rm.research_cycle=c.research_cycle AND rm.evidence_revision=m.evidence_revision AND rm.created_at>m.updated_at)))
     LIMIT 500`,[cycle,rev,projectId,cycle,rev,rev]);
   return [...new Set([...staleRows.map(r=>r.id),...legacyRuleIds])];
@@ -105,24 +105,32 @@ export async function refreshValidationMatrix(env,projectId,{candidateId=null,ca
   const config=await one(env.DB,`SELECT constraints_json FROM project_config WHERE project_id=?`,[projectId]);
   const constraints=safeJson(config?.constraints_json,{});
   if(!cands.length)return {rows:0,cycle,revision:rev};
-  // v0.10.16: a scoped refresh (one candidate after each compute job) is driven from the candidate ids, so it
-  // reads only that candidate's runs instead of every run of the revision (~10k D1 rows per compute job).
-  const runs=scoped
-    ?await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM json_each(?) j JOIN simulation_runs r ON r.candidate_id=j.value
-        WHERE r.project_id=? AND (r.phase='confirmation' OR (r.evidence_revision=? AND r.phase IN ('historical','stress','external'))) ORDER BY r.created_at DESC`,[scopeJson,projectId,rev])
-    :await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND (r.phase='confirmation' OR (r.evidence_revision=? AND r.phase IN ('historical','stress','external'))) ORDER BY r.created_at DESC`,[projectId,cycle,rev]);
-  const targetIds=scoped?new Set(scoped):null;
-  const runMap=latestByCandidate(targetIds?runs.filter(r=>targetIds.has(r.candidate_id)):runs);
-  // Human gate: 'human_recompute' (robust-confirmed candidates, drives approval) wins over 'human_screen'
-  // (same current-revision reviewer-model recompute for every other Synthetic-passing candidate, display only).
-  const humans=scoped
-    ?await all(env.DB,`SELECT v.candidate_id,v.validation_type,v.status,v.result_json FROM json_each(?) j JOIN validations v ON v.candidate_id=j.value WHERE v.project_id=? AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') ORDER BY v.created_at DESC`,[scopeJson,projectId,rev])
-    :await all(env.DB,`SELECT candidate_id,validation_type,status,result_json FROM validations WHERE project_id=? AND evidence_revision=? AND validation_type IN ('human_recompute','human_screen') ORDER BY created_at DESC`,[projectId,rev]);
-  const humanMap=new Map();
-  for(const h of humans){
-    if(targetIds&&!targetIds.has(h.candidate_id))continue;
-    const cur=humanMap.get(h.candidate_id);
-    if(!cur||(cur.validation_type==='human_screen'&&h.validation_type==='human_recompute'))humanMap.set(h.candidate_id,h);
+  // The SQLite optimizer previously drove the json_each JOIN from ALL project
+  // runs, then scanned the candidate list once per run. On the live system this
+  // consumed ~100k rows per 60-candidate matrix task. Use a bounded candidate
+  // list as the outer loop and indexed, exact-key latest-row probes instead.
+  // No scientific verdict rules are changed; confirmation may still come from
+  // an earlier evidence revision of the SAME candidate/current cycle.
+  const runMap=new Map(),humanMap=new Map();
+  for(let offset=0;offset<cands.length;offset+=60){
+    const ids=JSON.stringify(cands.slice(offset,offset+60).map(c=>c.id));
+    const [rr,hh]=await env.DB.batch([
+      env.DB.prepare(`WITH target AS (SELECT value id FROM json_each(?)), phases(phase) AS (VALUES('historical'),('stress'),('external'))
+        SELECT r.candidate_id,r.phase,r.result_json FROM target t
+        CROSS JOIN simulation_runs r ON r.id=(SELECT x.id FROM simulation_runs x INDEXED BY idx_runs_project_candidate_phase_created
+          WHERE x.project_id=? AND x.candidate_id=t.id AND x.phase='confirmation' ORDER BY x.created_at DESC,x.id DESC LIMIT 1)
+        UNION ALL
+        SELECT r.candidate_id,r.phase,r.result_json FROM target t CROSS JOIN phases ph
+        CROSS JOIN simulation_runs r ON r.id=(SELECT x.id FROM simulation_runs x INDEXED BY idx_runs_project_revision_phase
+          WHERE x.project_id=? AND x.evidence_revision=? AND x.phase=ph.phase AND x.candidate_id=t.id ORDER BY x.created_at DESC,x.id DESC LIMIT 1)`).bind(ids,projectId,projectId,rev),
+      env.DB.prepare(`WITH target AS (SELECT value id FROM json_each(?)), types(type) AS (VALUES('human_recompute'),('human_screen'))
+        SELECT v.candidate_id,v.validation_type,v.status,v.result_json FROM target t CROSS JOIN types ty
+        CROSS JOIN validations v ON v.id=(SELECT x.id FROM validations x INDEXED BY idx_validations_candidate_revision_type_created
+          WHERE x.project_id=? AND x.candidate_id=t.id AND x.evidence_revision=? AND x.validation_type=ty.type
+          ORDER BY x.created_at DESC,x.id DESC LIMIT 1)`).bind(ids,projectId,rev)
+    ]);
+    for(const r of rr.results||[])runMap.set(`${r.candidate_id}|${r.phase}`,r);
+    for(const h of hh.results||[]){const cur=humanMap.get(h.candidate_id);if(!cur||(cur.validation_type==='human_screen'&&h.validation_type==='human_recompute'))humanMap.set(h.candidate_id,h);}
   }
   // Read lazily: only needed to explain why a Synthetic-passing candidate has no Human verdict yet.
   let reviewerModelReady=null;

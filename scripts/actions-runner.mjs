@@ -16,22 +16,35 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220,maxRows
   // Event-driven wakeups usually arrive with durable work already queued. In that case skip the
   // scheduler-wide project/source probes and start consuming immediately; the fallback cron will
   // still run scheduleAll when the queue is empty.
+  // Run the bounded scheduler even with a backlog: deferred evidence and missing gate jobs
+  // cannot depend on the queue first becoming empty. D1 throttles still defer the whole run.
   const due=await env.DB.prepare(`SELECT 1 x FROM jobs WHERE status='queued' AND run_after<=? LIMIT 1`).bind(new Date().toISOString()).first();
-  const initial=due?[]:await scheduleAll(env,{process:false});
-  const first=Array.isArray(initial)?initial:[];
-  completed+=first.length;failures+=first.filter(r=>!r.ok).length;
-  // Reserve a due autonomous research step before the heavy compute queue can exhaust the runner.
-  let autonomousHandled=false;
-  if(env.AI&&seconds>=180&&(typeof env.DB.remaining!=='number'||env.DB.remaining>=100)){try{const a=await processAutonomyTick(env);autonomousHandled=a.status!=='idle';}catch(e){if(!/no such table|D1_SCHEMA_MISSING/.test(String(e.message)+' '+String(e.code)))throw e;}}
-  // Worker already drives the legacy lab independently.
-  if(!autonomousHandled&&env.AI&&env.LAB_RUN_ON_WORKER!=='true'&&(!env.DB.remaining||env.DB.remaining>=100)){const lab=await scheduleLab(env);if(lab.error)failures++;}
+  let scheduled=false;
+  if(!due){await scheduleAll(env,{process:false});scheduled=true;}
+  let auxiliaryErrors=0,autonomousHandled=false,labChecked=false;
+  const labTick=async()=>{
+    if(labChecked||!env.AI||seconds<180||Date.now()-started>(seconds-170)*1000||(typeof env.DB.remaining==='number'&&env.DB.remaining<150))return;
+    labChecked=true;
+    try{
+      const a=await processAutonomyTick(env);autonomousHandled=a.status!=='idle';
+      if(!autonomousHandled&&env.LAB_RUN_ON_WORKER!=='true'){const lab=await scheduleLab(env);if(lab.error)auxiliaryErrors++;}
+    }catch(e){
+      if(['D1_DAILY_LIMIT','D1_RATE_LIMITED'].includes(e.code)||e.message==='runner_api_budget_exhausted')throw e;
+      auxiliaryErrors++;console.error(JSON.stringify({...safeDiagnostic(e),stage:'lab_tick_isolated'}));
+    }
+    await beat();
+  };
   while(Date.now()-started<seconds*1000&&completed<maxJobs&&Number(env.DB.rowsRead||0)<maxRows&&!env.RUNNER_RATE_LIMIT_DEFERRED&&(typeof env.DB.remaining==='number'?env.DB.remaining>=60:env.DB.calls<maxCalls-80)){
    await beat();
-   const results=await processJobs(env);if(!results.length)break;
+   const results=await processJobs(env);if(!results.length){await labTick();break;}
    completed+=results.filter(r=>!r.deferred).length;failures+=results.filter(r=>!r.ok&&!r.deferred).length;if(results.some(r=>r.deferred&&r.reason!=='scope_changed')){env.RUNNER_BUDGET_DEFERRED=true;break;}
+   if(!scheduled&&completed>=1&&Date.now()-started<(seconds-30)*1000&&(typeof env.DB.remaining!=='number'||env.DB.remaining>=120)){
+     await scheduleAll(env,{process:false});scheduled=true;
+   }
+   if(completed>=1)await labTick();
   }
   if(typeof env.DB.remaining==='number'&&env.DB.remaining<60)env.RUNNER_BUDGET_DEFERRED=true;
-  if(!autonomousHandled&&!env.RUNNER_BUDGET_DEFERRED&&env.AI&&env.LAB_RUN_ON_WORKER==='true'&&Date.now()-started<(seconds-50)*1000&&env.DB.calls<maxCalls-100){await heartbeatRunner(env,token);const lab=await scheduleLab(env);if(lab.error)failures++;}
+  // Legacy LAB remains on the Worker; its failures must not consume core research budget.
   let progress=null;
   if(typeof env.DB.remaining!=='number'||env.DB.remaining>0){
    const result=await env.DB.batch([
@@ -40,7 +53,7 @@ export async function runActions(env,{seconds=240,maxJobs=5,maxCalls=220,maxRows
    ]);const c=result[1].results?.[0]||{};const candidates=[['pending',c.pending],['confirmed_feasible',c.confirmed_feasible],['infeasible',c.infeasible],['other',c.other]].filter(([,n])=>Number(n||0)>0).map(([status,n])=>({status,n:Number(n)}));progress={jobs:result[0].results||[],candidates};
   }
   const pending=progress?.jobs.some(j=>j.status==='queued'||j.status==='running');
-  return {status:failures?'completed_with_job_errors':env.RUNNER_RATE_LIMIT_DEFERRED?'rate_limit_deferred':env.RUNNER_BUDGET_DEFERRED?'budget_deferred':pending?'work_remaining':'completed',jobs:completed,failures,progress,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0),elapsed_seconds:Math.round((Date.now()-started)/1000)};
+  return {status:failures?'completed_with_job_errors':env.RUNNER_RATE_LIMIT_DEFERRED?'rate_limit_deferred':env.RUNNER_BUDGET_DEFERRED?'budget_deferred':pending?'work_remaining':'completed',jobs:completed,failures,auxiliary_errors:auxiliaryErrors,progress,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0),elapsed_seconds:Math.round((Date.now()-started)/1000)};
  }catch(error){if(error.code==='D1_DAILY_LIMIT'){console.error(JSON.stringify({...safeDiagnostic(error),stage:'processing_jobs'}));return {status:'d1_daily_limit_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};}if(error.code==='D1_RATE_LIMITED')return {status:'rate_limit_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};if(error.message==='runner_api_budget_exhausted')return {status:'budget_deferred',jobs:completed,failures,d1_api_calls:env.DB.calls,d1_rows_read:Number(env.DB.rowsRead||0)};primaryError=error;error.stage||='processing_jobs';throw error;}finally{try{if(env.DB.withControl)await env.DB.withControl(()=>releaseRunner(env,token,completed-failures));else await releaseRunner(env,token,completed-failures);}catch(error){if(primaryError||env.RUNNER_RATE_LIMIT_DEFERRED||error.code==='D1_RATE_LIMITED'||error.code==='D1_DAILY_LIMIT')console.error(JSON.stringify({...safeDiagnostic(error),stage:'release_runner_lease'}));else{error.stage='release_runner_lease';throw error;}}}
 }
 // v0.10.14: runner throughput is configurable (GitHub repository Variables → workflow env).

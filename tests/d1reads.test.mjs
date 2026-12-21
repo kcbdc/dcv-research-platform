@@ -36,15 +36,13 @@ test('finished projects cost zero reads: advance returns early and cron skips th
   assert.deepEqual(queued, ['live1']);
 });
 
-test('reviewer wait does not poll: a HOLD marker with no new observations stops re-queuing fit_reviewer', async () => {
+test('legacy reviewer marker cannot stop setup when there is no current validated candidate', async () => {
   const db = makeDb(), env = { DB: db }; await project(db);
   db.raw.prepare(`UPDATE projects SET reviewer_hold_marker='' WHERE id='p1'`).run();
   const r = await advanceProject(env, 'p1');
-  assert.equal(r.stage, 'human_review'); assert.equal(r.waiting, 'no_new_reviewer_observations');
+  assert.equal(r.stage, 'define');
   assert.equal(db.raw.prepare(`SELECT COUNT(*) n FROM jobs WHERE type='fit_reviewer'`).get().n, 0);
-  // 새 관측이 들어오면 마커와 달라져 다시 진행 가능(앞 단계 조건이 없는 이 최소 프로젝트에서는 define 단계로 판정되지만, 대기 분기는 탈출한다)
-  await db.prepare(`INSERT INTO reviewer_observations(id,project_id,participant_hash,ai_confidence,ai_correct,human_accept,response_ms,created_at) VALUES('o1','p1','a',0.5,1,1,10,?)`).bind(now()).run();
-  const r2 = await advanceProject(env, 'p1'); assert.notEqual(r2.waiting, 'no_new_reviewer_observations');
+  assert.equal(db.raw.prepare(`SELECT COUNT(*) n FROM jobs WHERE type='define_project'`).get().n, 1);
 });
 
 test('claimJobs reads in priority order using idx_jobs_claim (no temp sort over the whole queue)', async () => {

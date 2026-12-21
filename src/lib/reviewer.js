@@ -1,5 +1,5 @@
 import {heterogeneity} from './research_followup.js';
-import { one, run, audit, enqueue } from './db.js';
+import { one, run, audit, enqueueOnce } from './db.js';
 import { nowIso, mulberry32, quantile } from './util.js';
 import { latestDefinition } from './define.js';
 import { bust } from './memo.js';
@@ -59,6 +59,7 @@ export function fitMixedLogitApprox(rows,{iterations=220,lambda=4}={}){
 export async function fitReviewerModel(env,projectId){
   const p=await one(env.DB,`SELECT research_cycle,evidence_revision,human_pool_prior_cycles,reviewer_last_observed_at FROM projects WHERE id=?`,[projectId]);
   const def=await latestDefinition(env,projectId),v=def?.content?.validation||{},protocol=String(v.human_protocol||'main_v2'),cycle=Number(p?.research_cycle||1);
+  if(await one(env.DB,'SELECT 1 x FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? LIMIT 1',[projectId,cycle,Number(p.evidence_revision)])){await enqueueOnce(env,projectId,'recompute_project',{},65);return {status:'ALREADY_FITTED_OR_SUPERSEDED'};}
   const fastMs=Number(v.human_fast_ms||800),slowMs=Number(v.human_slow_ms||60000),mainRequired=Number(v.human_main_n||30),attentionRequired=Number(v.human_attention_n||3);
   // Current-cycle, normalized trial metadata is authoritative. This prevents old-cycle rows with the
   // same protocol string from leaking into the current reviewer model and avoids JSON-expression scans.
@@ -100,7 +101,7 @@ export async function fitReviewerModel(env,projectId){
   if(!Number(inserted.meta?.changes||0))return {status:'ALREADY_FITTED_OR_SUPERSEDED'};
   bust(env,projectId); await run(env.DB,'UPDATE projects SET reviewer_hold_marker=NULL WHERE id=? AND research_cycle=? AND evidence_revision=?',[projectId,cycle,Number(p.evidence_revision)]);
   await audit(env,projectId,'agent','reviewer.fit.complete','reviewer_model',id,{...model,cycle,revision:Number(p.evidence_revision)});
-  await enqueue(env,projectId,'recompute_project',{},65);
+  await enqueueOnce(env,projectId,'recompute_project',{},65);
   return {status:'CONFIRM',fit_status:'FITTED',performance_status:model.performance_status,id,model};
 }
 

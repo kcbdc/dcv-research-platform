@@ -106,7 +106,8 @@ async function collectBojo(env,cfg){
   const key=secretValue(env,'BOJO_API_KEY');if(!key)throw new Error('BOJO_API_KEY_NOT_CONFIGURED');
   const u=new URL(cfg.endpoint_url);for(const [k,v] of Object.entries(cfg.query||{}))if(!u.searchParams.has(k))u.searchParams.set(k,String(v));
   u.searchParams.set('resultType','json');u.searchParams.set('serviceKey',key);const page=Number(cfg.sync_page||u.searchParams.get('pageNo')||1);u.searchParams.set('pageNo',String(page));
-  const {text}=await responseText(u.toString(),{timeoutMs:25000,retries:2});const dg=dataGoKrError(text,u.hostname);if(dg)throw new Error('BOJO_API_ERROR:'+dg);if(text.trim().startsWith('<'))throw new Error('BOJO_XML_RESPONSE:check_key_and_JSON_access');
+  const onWorker=env.COMPUTE_EXECUTOR==='hybrid'&&env.EXTERNAL_RUNTIME!=='github-actions';
+  const {text}=await responseText(u.toString(),{timeoutMs:onWorker?15000:25000,retries:onWorker?0:2});const dg=dataGoKrError(text,u.hostname);if(dg)throw new Error('BOJO_API_ERROR:'+dg);if(text.trim().startsWith('<'))throw new Error('BOJO_XML_RESPONSE:check_key_and_JSON_access');
   const data=parseJsonBody(text,'BOJO'),response=data.response||data,code=response.header?.resultCode??data.resultCode;
   if(code!=null&&!['00','0','0000'].includes(String(code)))throw new Error('BOJO_API_ERROR:'+String(code));
   const body=response.body||response;let list=pathGet(data,cfg.rows_path);if(list==null)list=body.items?.item||body.items;
@@ -145,17 +146,29 @@ async function upsertObservations(env,projectId,source,rows){
 }
 
 export async function collectOfficialSource(env,projectId,source){
-  const d=OFFICIAL_CONNECTORS[source.connector_id];if(!d)throw new Error(`unknown_connector:${source.connector_id}`);const cfg=safeJson(source.config_json,d.default_config),runId=uid('sync'),started=nowIso();await run(env.DB,`INSERT INTO official_source_sync_runs(id,project_id,source_id,connector_id,case_layer,started_at,status) VALUES(?,?,?,?,?,?,'running')`,[runId,projectId,source.id,d.id,d.case_layer,started]);
+  const d=OFFICIAL_CONNECTORS[source.connector_id];if(!d)throw new Error(`unknown_connector:${source.connector_id}`);const cfg=safeJson(source.config_json,d.default_config),runId=uid('sync'),started=nowIso();const claim=await run(env.DB,`INSERT INTO official_source_sync_runs(id,project_id,source_id,connector_id,case_layer,started_at,status)
+    SELECT ?,?,?,?,?,?,'running' WHERE NOT EXISTS(SELECT 1 FROM official_source_sync_runs WHERE project_id=? AND source_id=? AND status='running' AND started_at>?)`,[runId,projectId,source.id,d.id,d.case_layer,started,projectId,source.id,new Date(Date.now()-300000).toISOString()]);
+  if(!Number(claim.meta?.changes||0))return {inserted:0,fetched:0,changed:0,skipped:'collection_in_flight',connector_id:d.id,case_layer:d.case_layer};
   try{let rows=[],pack=null;if(d.id==='bojo_openapi'&&cfg.endpoint_url?.includes('/T_OPD_PRMSCT_SBBGST')){pack=await collectBojo(env,cfg);rows=pack.rows;}else if(d.id==='bis_cpmi')rows=await collectBis(cfg);else if(d.id==='ecb_supervisory')rows=await collectEcb(cfg);else if(d.id==='bok_ecos'){pack=await collectEcos(env,cfg);rows=pack.rows;}else if(d.id==='openfiscal'){pack=await collectOpenFiscal(env,cfg);rows=pack.rows;}else rows=await collectConfigurable(env,d,cfg);if(!rows.length)throw new Error('NO_DATA_ROWS:check_series_key_and_period');const changed=await upsertObservations(env,projectId,source,rows);
     // A paged Bojo response contains only one page; coverage must describe all
     // unique observations accumulated in D1, not the latest page's ten rows.
     const bojoCoverage=d.id==='bojo_openapi'?await one(env.DB,`SELECT COUNT(*) rows,COUNT(DISTINCT metric_code) metrics,MIN(period) first_period,MAX(period) last_period FROM official_observations WHERE source_id=?`,[source.id]):null;
-    const mapping=(d.id==='bis_cpmi'||d.id==='ecb_supervisory')?await refreshOfficialMappings(env,projectId,d.id):{updated:0,mappings:[]};await run(env.DB,`UPDATE official_source_sync_runs SET completed_at=?,status='ok',fetched_rows=?,changed_rows=?,detail_json=? WHERE id=?`,[nowIso(),rows.length,changed,JSON.stringify({connector_id:d.id,connector_meta:pack?.meta||null,mapping_updated:mapping.updated,mappings:mapping.mappings.map(x=>({key:x.mapping_key,status:x.status,period:x.period,value:x.value}))}),runId]);{const ts=nowIso(),periods=rows.map(x=>String(x.period||'')).filter(Boolean).sort(),coverage=bojoCoverage||{rows:rows.length,metrics:new Set(rows.map(x=>x.metric_code)).size,first_period:periods[0]||null,last_period:periods.at(-1)||null};await run(env.DB,`UPDATE data_sources SET last_fetched_at=?,last_status='ok',last_record_count=?,coverage_json=?,next_fetch_at=strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || cadence_minutes || ' minutes')) WHERE id=?`,[ts,Number(coverage.rows||0),JSON.stringify(coverage),ts,source.id]);}if(d.id==='bojo_openapi')await run(env.DB,`UPDATE data_sources SET config_json=?,last_fetched_at=?,last_status=?,next_fetch_at=? WHERE id=?`,[JSON.stringify({...cfg,sync_page:pack?.nextPage||1}),pack?.partial?null:nowIso(),pack?.partial?'partial:resume_next_page':'ok',pack?.partial?nowIso():null,source.id]);return{inserted:changed,fetched:rows.length,changed,partial:!!pack?.partial,connector_id:d.id,case_layer:d.case_layer,mapping,meta:pack?.meta||null};}
+    const mapping=(d.id==='bis_cpmi'||d.id==='ecb_supervisory')?await refreshOfficialMappings(env,projectId,d.id):{updated:0,mappings:[]};await run(env.DB,`UPDATE official_source_sync_runs SET completed_at=?,status='ok',fetched_rows=?,changed_rows=?,detail_json=? WHERE id=?`,[nowIso(),rows.length,changed,JSON.stringify({connector_id:d.id,connector_meta:pack?.meta||null,mapping_updated:mapping.updated,mappings:mapping.mappings.map(x=>({key:x.mapping_key,status:x.status,period:x.period,value:x.value}))}),runId]);{
+      const ts=nowIso(),periods=rows.map(x=>String(x.period||'')).filter(Boolean).sort();
+      const coverage=bojoCoverage||{rows:rows.length,metrics:new Set(rows.map(x=>x.metric_code)).size,first_period:periods[0]||null,last_period:periods.at(-1)||null};
+      const bojo=d.id==='bojo_openapi',partial=bojo&&!!pack?.partial;
+      // One write commits cursor, coverage and cadence together. Partial pages never mark a
+      // full refresh complete; an earlier successful refresh timestamp is retained.
+      await run(env.DB,`UPDATE data_sources SET config_json=CASE WHEN ? THEN ? ELSE config_json END,
+        last_fetched_at=CASE WHEN ? THEN last_fetched_at ELSE ? END,last_status=?,last_record_count=?,coverage_json=?,
+        next_fetch_at=CASE WHEN ? THEN ? ELSE strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || cadence_minutes || ' minutes')) END WHERE id=?`,
+        [bojo?1:0,JSON.stringify({...cfg,sync_page:pack?.nextPage||1}),partial?1:0,ts,partial?'partial:resume_next_page':'ok',Number(coverage.rows||0),JSON.stringify(coverage),partial?1:0,ts,ts,source.id]);
+    }return{inserted:changed,fetched:rows.length,changed,partial:!!pack?.partial,connector_id:d.id,case_layer:d.case_layer,mapping,meta:pack?.meta||null};}
   catch(e){
     const transient=isTransientGatewayError(e),cached=Number(source.last_record_count||0)>0;
     // Never mark a failed refresh as success. Previous observations and coverage remain untouched.
     const state=transient?(cached?'degraded:upstream_unavailable':'retry:upstream_unavailable'):`error:${String(e).slice(0,120)}`;
-    await run(env.DB,`UPDATE official_source_sync_runs SET completed_at=?,status='error',error_text=? WHERE id=?`,[nowIso(),String(e).slice(0,500),runId]);
+    await run(env.DB,`UPDATE official_source_sync_runs SET completed_at=?,status='error',error_text=?,detail_json=? WHERE id=?`,[nowIso(),String(e).slice(0,500),JSON.stringify({runtime:env.EXTERNAL_RUNTIME||'worker',retry_after_minutes:Math.min(Number(source.cadence_minutes||30),30),cached}),runId]);
     await run(env.DB,`UPDATE data_sources SET last_status=?,next_fetch_at=strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || MIN(cadence_minutes,30) || ' minutes')) WHERE id=?`,[state,nowIso(),source.id]);
     // Preserve the real failure in the sync audit, while giving collection callers a recoverable result.
     if(transient)return {inserted:0,fetched:0,changed:0,partial:false,degraded:true,cached,connector_id:d.id,case_layer:d.case_layer,error:explainConnectorError(e)};
@@ -166,7 +179,7 @@ export async function collectOfficialSource(env,projectId,source){
 // Cloudflare 522 is an upstream connection timeout, not a bad API key or invalid stored observation.
 // Keep historical coverage and expose a recoverable, explicitly stale state without pretending the refresh succeeded.
 function isTransientGatewayError(error){
-  return /(?:HTTP_(?:502|503|504|520|521|522|523|524|525|526)\b|FETCH_TIMEOUT:)/.test(String(error?.message||error||''));
+  return /(?:HTTP_(?:408|429|500|502|503|504|520|521|522|523|524|525|526)\b|FETCH_TIMEOUT:|FETCH_FAILED:)/.test(String(error?.message||error||''));
 }
 
 const ERROR_HINTS=[
@@ -214,12 +227,17 @@ export async function collectDueOfficialSources(env,{projectId=null,limit=2,forc
   if(projectId){where.push('project_id=?');binds.push(projectId);}
   where.push('project_id NOT IN (SELECT id FROM projects WHERE human_freeze=1)'); // v0.10.12 human freeze
   if(!force){where.push("COALESCE(next_fetch_at,'1970-01-01T00:00:00.000Z')<=?");binds.push(now);}
+  // On gateway failure give Actions the next due window before the Worker tries again.
+  // If Actions is unavailable, the normal inline retry resumes after ten minutes.
+  if(!force&&env.COMPUTE_EXECUTOR==='hybrid'&&env.EXTERNAL_RUNTIME!=='github-actions'){
+    where.push("(connector_id<>'bojo_openapi' OR COALESCE(last_status,'') NOT IN ('retry:upstream_unavailable','degraded:upstream_unavailable') OR julianday(next_fetch_at)<=julianday(?))");binds.push(new Date(Date.now()-600000).toISOString());
+  }
   const order=force?"COALESCE(last_fetched_at,'') ASC,id":"COALESCE(next_fetch_at,'1970-01-01T00:00:00.000Z'),id";
   const sources=await all(env.DB,`SELECT * FROM data_sources WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ?`,[...binds,Math.max(1,Math.min(8,Number(limit)||2))]);
   const attempted=[],t0=Date.now();
   for(const src of sources){
     if(attempted.length&&Date.now()-t0>budgetMs){attempted.push({connector_id:src.connector_id,project_id:src.project_id,ok:null,skipped:'time_budget'});continue;}
-    try{const r=await collectOfficialSource(env,src.project_id,src);attempted.push({connector_id:src.connector_id,project_id:src.project_id,ok:!r.degraded,degraded:!!r.degraded,cached:!!r.cached,fetched:r.fetched,inserted:Number(r.inserted||0),partial:!!r.partial,...(r.error?{error:r.error}: {})});}
+    try{const r=await collectOfficialSource(env,src.project_id,src);attempted.push({connector_id:src.connector_id,project_id:src.project_id,ok:r.skipped?null:!r.degraded,skipped:r.skipped||undefined,degraded:!!r.degraded,cached:!!r.cached,fetched:r.fetched,inserted:Number(r.inserted||0),partial:!!r.partial,...(r.error?{error:r.error}: {})});}
     catch(e){attempted.push({connector_id:src.connector_id,project_id:src.project_id,ok:false,...explainConnectorError(e)});}
   }
   return {attempted,processed:attempted.filter(x=>x.ok!==null).length};

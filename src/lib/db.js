@@ -134,12 +134,14 @@ export async function claimJobs(env, limit=4) {
   // This is scheduling only: no change to scientific PASS/FAIL criteria.
   const laneOrder=lane==='github-hybrid'
     ? `CASE
+      WHEN type IN ('validate_project','fit_reviewer','recompute_project','finalize_recompute','approve_project') AND julianday(created_at)<=julianday('now','-15 minutes') THEN -1
       WHEN type='compute_candidate' AND phase='exploration' AND julianday(created_at)<=julianday('now','-15 minutes') THEN 0
       WHEN type='compute_candidate' AND phase IN ('historical','stress') THEN 1
       WHEN type='compute_candidate' AND phase='confirmation' THEN 2
       WHEN type='compute_candidate' AND phase='refinement' THEN 3
-      WHEN type='compute_candidate' THEN 4
       WHEN type IN ('validate_project','fit_reviewer') THEN 4
+      WHEN type='compute_candidate' AND phase='recompute' THEN 4
+      WHEN type='compute_candidate' THEN 5
       WHEN type IN (${SHARED_FAST_JOB_TYPES.map(x=>`'${x}'`).join(',')}) THEN 6
       ELSE 5 END,`
     : '';

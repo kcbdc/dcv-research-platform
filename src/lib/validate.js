@@ -1,4 +1,4 @@
-import { all, one, run, audit, enqueue } from './db.js';
+import { all, one, run, audit, enqueueOnce } from './db.js';
 import { latestDefinition } from './define.js';
 import { nowIso, uid, safeJson, stableStringify, sha256Hex } from './util.js';
 import { computeRegretTable } from './compute.js';
@@ -43,7 +43,7 @@ export async function validateProject(env,projectId){
   await refreshValidationMatrix(env,projectId);
   await audit(env,projectId,'agent','validate.robust.complete','project',projectId,result);
   const rm=await one(env.DB,`SELECT id FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? LIMIT 1`,[projectId,cycle,rev]);
-  if(rm&&cands.some(c=>c.status==='confirmed_feasible'))await enqueue(env,projectId,'recompute_project',{},65); else if(cands.some(c=>c.status==='confirmed_feasible'))await enqueue(env,projectId,'fit_reviewer',{},60);
+  if(rm&&cands.some(c=>c.status==='confirmed_feasible'))await enqueueOnce(env,projectId,'recompute_project',{},65); else if(cands.some(c=>c.status==='confirmed_feasible')){const {ensureReviewerFit}=await import('./orchestrator.js');await ensureReviewerFit(env,projectId,cycle,rev);}
   return result;
 }
 export async function bestConfirmedCandidate(env,projectId,validationType='robust'){

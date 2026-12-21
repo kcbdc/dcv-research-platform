@@ -10,7 +10,7 @@ const validationStatus=v=>v==='CONFIRM'?'PASS':v==='REJECT'?'FAIL':v==='HOLD'?'H
 //     non-inferiority contrasts are no longer ignored by the per-group statuses.
 // v5: BIS/ECB use the powered 'external' phase (EXTERNAL-POWER-v1) when present; a HOLD that comes only from
 //     the ~21-episode stress subset is labelled UNDERPOWERED instead of being shown as a verdict.
-export const MATRIX_RULES_VERSION=5;
+export const MATRIX_RULES_VERSION=6;
 
 // Phase-level non-inferiority (candidate vs matched K0 baseline) is stored in result.noninferiority and
 // is already part of result.classification, but validation_groups[*].classification is computed before it.
@@ -87,8 +87,9 @@ export async function staleMatrixCandidates(env,projectId,{cycle=null,rev=null,r
   const staleRows=await all(env.DB,`SELECT c.id FROM design_candidates c
     LEFT JOIN candidate_validation_matrix m ON m.project_id=c.project_id AND m.candidate_id=c.id AND m.research_cycle=? AND m.evidence_revision=?
     WHERE c.project_id=? AND c.research_cycle=? AND (m.candidate_id IS NULL
-      OR EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') AND r.created_at>m.updated_at)
-      OR EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') AND v.created_at>m.updated_at))
+      OR EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND (r.phase='confirmation' OR (r.evidence_revision=? AND r.phase IN ('historical','stress','external'))) AND r.created_at>m.updated_at)
+      OR EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type IN ('human_recompute','human_screen') AND v.created_at>m.updated_at)
+      OR (m.synthetic_status='PASS' AND EXISTS(SELECT 1 FROM reviewer_models rm WHERE rm.project_id=c.project_id AND rm.research_cycle=c.research_cycle AND rm.evidence_revision=m.evidence_revision AND rm.created_at>m.updated_at)))
     LIMIT 500`,[cycle,rev,projectId,cycle,rev,rev]);
   return [...new Set([...staleRows.map(r=>r.id),...legacyRuleIds])];
 }
@@ -108,8 +109,8 @@ export async function refreshValidationMatrix(env,projectId,{candidateId=null,ca
   // reads only that candidate's runs instead of every run of the revision (~10k D1 rows per compute job).
   const runs=scoped
     ?await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM json_each(?) j JOIN simulation_runs r ON r.candidate_id=j.value
-        WHERE r.project_id=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') ORDER BY r.created_at DESC`,[scopeJson,projectId,rev])
-    :await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external') ORDER BY r.created_at DESC`,[projectId,cycle,rev]);
+        WHERE r.project_id=? AND (r.phase='confirmation' OR (r.evidence_revision=? AND r.phase IN ('historical','stress','external'))) ORDER BY r.created_at DESC`,[scopeJson,projectId,rev])
+    :await all(env.DB,`SELECT r.candidate_id,r.phase,r.result_json FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND (r.phase='confirmation' OR (r.evidence_revision=? AND r.phase IN ('historical','stress','external'))) ORDER BY r.created_at DESC`,[projectId,cycle,rev]);
   const targetIds=scoped?new Set(scoped):null;
   const runMap=latestByCandidate(targetIds?runs.filter(r=>targetIds.has(r.candidate_id)):runs);
   // Human gate: 'human_recompute' (robust-confirmed candidates, drives approval) wins over 'human_screen'
@@ -199,7 +200,11 @@ export async function getValidationMatrix(env,projectId){
   // A new revision can contain placeholder NA rows. Treat them as not yet validated,
   // retaining the last informative snapshot instead of rendering a wiped figure.
   const noObservedGates = rs => !rs.some(r=>DIMS.some(k=>['PASS','FAIL','HOLD'].includes(r[k.toLowerCase()+'_status'])));
-  if(!rows.length || noObservedGates(rows)){
+  // A carried-forward confirmation alone is not an informative *new revision* snapshot.
+  // Preserve the last known full matrix until any genuinely new result arrives.
+  const inheritedOnly=rows.length&&rows.every(r=>['NA','HOLD'].includes(r.historical_status)&&['NA','HOLD'].includes(r.adversarial_status)&&['NA','HOLD'].includes(r.bis_status)&&['NA','HOLD'].includes(r.ecb_status)&&['NA','HOLD'].includes(r.human_status));
+  const hasCurrentResult=inheritedOnly?await one(env.DB,`SELECT 1 x FROM simulation_runs r JOIN design_candidates c ON c.id=r.candidate_id WHERE r.project_id=? AND c.research_cycle=? AND r.evidence_revision=? AND r.phase IN ('confirmation','historical','stress','external','recompute') LIMIT 1`,[projectId,currentCycle,currentRev]):null;
+  if(!rows.length || noObservedGates(rows) || (inheritedOnly&&!hasCurrentResult)){
     const snap=await one(env.DB,`SELECT research_cycle,evidence_revision,MAX(updated_at) updated_at FROM candidate_validation_matrix WHERE project_id=? AND (research_cycle<? OR (research_cycle=? AND evidence_revision<?)) GROUP BY research_cycle,evidence_revision ORDER BY research_cycle DESC,evidence_revision DESC LIMIT 1`,[projectId,currentCycle,currentCycle,currentRev]);
     if(snap){ cycle=Number(snap.research_cycle||1);rev=Number(snap.evidence_revision||0);snapshotUpdatedAt=snap.updated_at||null;rows=await matrixRows(env,projectId,cycle,rev);stale=rows.length>0; }
   }

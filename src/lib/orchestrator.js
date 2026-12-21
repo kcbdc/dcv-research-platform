@@ -3,6 +3,7 @@ import {executeBoundaryTask} from './human_boundary.js';
 import {finishResearchOutcome} from './research_outcome.js';
 import {executeFinal} from './research_final.js';
 import { claimJobs, finishJob, enqueue, enqueueOnce, enqueueMany, pruneJobs, wakeDueJobs, all, one, run, audit, latestReviewerFit } from './db.js';
+import { nowIso, safeJson } from './util.js';
 import { ensureFrozenProtocol } from './rigor.js';
 import { defineProject } from './define.js';
 import { collectProject } from './collectors.js';
@@ -81,6 +82,23 @@ export async function recoverStrandedCandidates(env,projectId,cycle,{limit=60,fo
   return {queued:payloads.length};
 }
 
+// Repair a missing fit job independently of candidate throughput. A recorded, current-scope
+// sample HOLD remains a real WAIT until observations change; an old or missing audit is not proof of HOLD.
+export async function ensureReviewerFit(env,projectId,cycle,rev){
+  const p=await one(env.DB,`SELECT research_cycle,evidence_revision,reviewer_hold_marker,reviewer_last_observed_at FROM projects WHERE id=?`,[projectId]);
+  if(!p||Number(p.research_cycle)!==cycle||Number(p.evidence_revision)!==rev)return {status:'scope_changed'};
+  if(await one(env.DB,`SELECT 1 x FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? LIMIT 1`,[projectId,cycle,rev]))return {status:'fitted'};
+  if(await jobExists(env,projectId,'fit_reviewer'))return {status:'in_flight'};
+  const fit=await latestReviewerFit(env,projectId),detail=safeJson(fit?.detail_json,{});
+  if(p.reviewer_hold_marker!=null&&p.reviewer_hold_marker===(p.reviewer_last_observed_at??'')&&fit?.action==='reviewer.fit.hold'&&Number(detail.cycle)===cycle&&Number(detail.revision)===rev&&detail.reason==='human_sample_or_interval_incomplete')return {status:'sample_hold'};
+  // A permanent implementation error is not a sample HOLD. Retry at most once per hour after
+  // exhausting job attempts; surface the failure in jobs instead of spinning every minute.
+  const recentFailure=await one(env.DB,`SELECT 1 x FROM jobs WHERE project_id=? AND type='fit_reviewer' AND status='failed' AND updated_at>? LIMIT 1`,[projectId,new Date(Date.now()-3600000).toISOString()]);
+  if(recentFailure)return {status:'failed_cooldown'};
+  const id=await enqueueOnce(env,projectId,'fit_reviewer',{research_cycle:cycle,evidence_revision:rev},60);
+  return {status:id?'queued':'in_flight'};
+}
+
 // v0.10.14 — rolling (interim) evidence gates.
 // G3 Robust Validation is a per-candidate rule (confirmation+historical+stress all FEASIBLE). It used to
 // run only after the WHOLE candidate pool finished exploring, so a few slow/stranded candidates froze
@@ -95,7 +113,11 @@ export async function advanceInterimGates(env,projectId,cycle,rev,{force=false}=
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
       AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='historical' AND r.evidence_revision=?)
       AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=?)
-      AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type='robust' AND v.evidence_revision=?)) ready_unvalidated,
+      AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type='robust' AND v.evidence_revision=?
+        AND COALESCE(json_extract(v.result_json,'$.reason'),'')<>'incomplete')) ready_unvalidated,
+    EXISTS(SELECT 1 FROM validations v JOIN design_candidates c ON c.id=v.candidate_id WHERE v.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible' AND v.validation_type='robust' AND v.evidence_revision=? AND COALESCE(json_extract(v.result_json,'$.reason'),'')<>'incomplete'
+      AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='historical' AND r.evidence_revision=v.evidence_revision)
+      AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=v.evidence_revision)) has_validated,
     EXISTS(SELECT 1 FROM validations v WHERE v.project_id=? AND v.evidence_revision=? AND v.validation_type='robust' AND v.created_at>?) recent_validation,
     EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=? AND j.status IN ('queued','running') AND j.type IN ('validate_project','fit_reviewer','recompute_project','finalize_recompute')) gate_job,
     EXISTS(SELECT 1 FROM jobs j WHERE j.project_id=? AND j.status IN ('queued','running') AND j.type='compute_candidate' AND j.phase='recompute') recompute_job,
@@ -105,14 +127,18 @@ export async function advanceInterimGates(env,projectId,cycle,rev,{force=false}=
     EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
       AND EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='recompute' AND r.evidence_revision=?)
       AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type IN ('human_recompute','human_screen') AND v.evidence_revision=?)) finalize_missing`,
-    [projectId,cycle,projectId,cycle,rev,rev,rev,projectId,rev,new Date(Date.now()-Math.max(0,Number(env.INTERIM_VALIDATE_MINUTES??60))*60000).toISOString(),projectId,projectId,projectId,cycle,rev,projectId,cycle,rev,projectId,cycle,rev,rev]);
+    [projectId,cycle,projectId,cycle,rev,rev,rev,projectId,cycle,rev,projectId,rev,new Date(Date.now()-Math.max(0,Number(env.INTERIM_VALIDATE_MINUTES??60))*60000).toISOString(),projectId,projectId,projectId,cycle,rev,projectId,cycle,rev,projectId,cycle,rev,rev]);
   // v0.10.14b: do not wait until EVERY confirmed candidate has robust runs — new confirmations keep arriving
   // (100 -> 109), so that condition was a moving target and G3 never ran. Validate whichever confirmed
   // candidates are robust-complete, at most once per INTERIM_VALIDATE_MINUTES (validateProject writes one
   // row per candidate). Incomplete candidates are recorded as HOLD 'incomplete' and picked up next time.
   if(!g||!Number(g.has_confirmed)||Number(g.gate_job))return {interim:null};
-  if(Number(g.ready_unvalidated)){if(Number(g.recent_validation))return {interim:null,waiting:'interim_validate_cooldown'};await enqueueOnce(env,projectId,'validate_project',{interim:true},55);return {interim:'validate'};}
-  if(!Number(g.reviewer_ready))return {interim:null};   // fit_reviewer is driven by validateProject / new human evidence
+  if(Number(g.ready_unvalidated)&&!Number(g.recent_validation)){await enqueueOnce(env,projectId,'validate_project',{interim:true},55);return {interim:'validate'};}
+  if(!Number(g.reviewer_ready)){
+    if(!Number(g.has_validated))return {interim:null,waiting:Number(g.ready_unvalidated)?'interim_validate_cooldown':'robust_evidence_pending'};
+    const fit=await ensureReviewerFit(env,projectId,cycle,rev);
+    return {interim:fit.status==='queued'?'fit_reviewer':null,waiting:fit.status};
+  }
   if(Number(g.recompute_job))return {interim:null};
   if(Number(g.recompute_missing)){await enqueueOnce(env,projectId,'recompute_project',{interim:true},65);return {interim:'recompute'};}
   if(Number(g.finalize_missing)){await enqueueOnce(env,projectId,'finalize_recompute',{interim:true},80);return {interim:'finalize'};}
@@ -169,7 +195,11 @@ export async function advanceProject(env,projectId){
       WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
         AND (NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='historical' AND r.evidence_revision=?)
           OR NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=?)) LIMIT 1`,[projectId,cycle,revision,revision]):null;
-    if(!pending&&!missingRobust)return {stage:'complete'};
+    const missingHuman=await one(env.DB,`SELECT 1 x FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'
+      AND (NOT EXISTS(SELECT 1 FROM reviewer_models m WHERE m.project_id=c.project_id AND m.research_cycle=? AND m.evidence_revision=?)
+        OR NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='recompute' AND r.evidence_revision=?)
+        OR NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type IN ('human_recompute','human_screen') AND v.evidence_revision=?)) LIMIT 1`,[projectId,cycle,cycle,revision,revision,revision]);
+    if(!pending&&!missingRobust&&!missingHuman)return {stage:'complete'};
     await run(env.DB,`UPDATE projects SET status='running',reviewer_hold_marker=NULL WHERE id=?`,[projectId]);
     p.status='running';p.reviewer_hold_marker=null;
   }
@@ -177,7 +207,7 @@ export async function advanceProject(env,projectId){
   // 인간 검토자 표본을 기다리는 중(마지막 fit_reviewer 가 HOLD 였고 그 뒤 새 관측이 없음)이면,
   // 앞 단계(후보/시뮬레이션/검증) 점검을 반복할 필요가 없다. 마커는 모든 앞 단계가 끝난 뒤에만 기록된다.
   if(p.reviewer_hold_marker!==null && p.reviewer_hold_marker!==undefined){
-    const model=await one(env.DB,`SELECT 1 x FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? UNION ALL SELECT 1 x FROM design_candidates WHERE project_id=? AND research_cycle=? AND status='pending' LIMIT 1`,[projectId,Number(p.research_cycle||1),Number(p.evidence_revision||0),projectId,Number(p.research_cycle||1)]);
+    const model=await one(env.DB,`SELECT 1 x FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? UNION ALL SELECT 1 x FROM design_candidates WHERE project_id=? AND research_cycle=? AND status IN ('pending','unresolved','provisionally_feasible','confirmed_feasible') LIMIT 1`,[projectId,Number(p.research_cycle||1),Number(p.evidence_revision||0),projectId,Number(p.research_cycle||1)]);
     if(!model){
       if((p.reviewer_last_observed_at??'')===p.reviewer_hold_marker){
         const fit=await latestReviewerFit(env,projectId);
@@ -296,6 +326,7 @@ export async function advanceProject(env,projectId){
       }
     }
     if(robustGate){
+      await advanceInterimGates(env,projectId,cycle,rev);
       await setStage(env,p,'validate');
       return {stage:'robust',queued:queuedRobust};
     }
@@ -311,7 +342,8 @@ export async function advanceProject(env,projectId){
   const humanScreenRows=valAgg.filter(v=>v.t==='human_screen').reduce((a,v)=>a+Number(v.d||0),0);
   // Every confirmed_feasible candidate gets a human-reviewer recompute so the Matrix Human column is populated.
   const humanTargets=Math.max(feasible,robustConfirmed);
-  if(robustRows<total){
+  const unfinishedRobust=await one(env.DB,`SELECT 1 x FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible' AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.validation_type='robust' AND v.evidence_revision=? AND COALESCE(json_extract(v.result_json,'$.reason'),'')<>'incomplete') LIMIT 1`,[projectId,cycle,rev]);
+  if(robustRows<total||unfinishedRobust){
     if(!(await jobExists(env,projectId,'validate_project'))) await enqueue(env,projectId,'validate_project',{},55);
     await setStage(env,p,'validate');
     return {stage:'validate'};
@@ -319,17 +351,9 @@ export async function advanceProject(env,projectId){
 
   const reviewer=await one(env.DB,`SELECT id FROM reviewer_models WHERE project_id=? AND research_cycle=? AND evidence_revision=? ORDER BY version DESC LIMIT 1`,[projectId,cycle,rev]);
   if(!reviewer){
-    // 이전: 표본 게이트(참가자 30명, 정답/오답 각 60건)를 통과할 때까지 fit_reviewer ↔ advance_project 가
-    //       (HOLD → 900초 뒤 advance → fit_reviewer ...) 무한 반복하며 매번 reviewer_observations 를 읽었다.
-    // 이후: 마지막 HOLD 이후 새 관측이 없으면 대기. 새 관측은 POST /reviewer-observations 가 advance 를 깨운다.
-    const marker=p.reviewer_last_observed_at??'';
-    if(p.reviewer_hold_marker!==null && p.reviewer_hold_marker!==undefined && p.reviewer_hold_marker===marker){
-      await setStage(env,p,'validate');
-      return {stage:'human_review',waiting:'no_new_reviewer_observations'};
-    }
-    if(!(await jobExists(env,projectId,'fit_reviewer'))) await enqueue(env,projectId,'fit_reviewer',{},60);
+    const fit=await ensureReviewerFit(env,projectId,cycle,rev);
     await setStage(env,p,'validate');
-    return {stage:'human_review'};
+    return {stage:'human_review',waiting:fit.status==='sample_hold'?'no_new_reviewer_observations':fit.status};
   }
 
   if((rn.recompute||0)<humanTargets){
@@ -338,7 +362,8 @@ export async function advanceProject(env,projectId){
     return {stage:'recompute'};
   }
 
-  if(humanRows<robustConfirmed||(humanRows+humanScreenRows)<humanTargets){
+  const unfinishedHuman=await one(env.DB,`SELECT 1 x FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible' AND NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=? AND v.validation_type=CASE WHEN EXISTS(SELECT 1 FROM validations rv WHERE rv.candidate_id=c.id AND rv.validation_type='robust' AND rv.evidence_revision=? AND rv.status='CONFIRM' AND NOT EXISTS(SELECT 1 FROM validations x WHERE x.candidate_id=rv.candidate_id AND x.evidence_revision=rv.evidence_revision AND x.validation_type=rv.validation_type AND (x.created_at>rv.created_at OR (x.created_at=rv.created_at AND x.id>rv.id)))) THEN 'human_recompute' ELSE 'human_screen' END ) LIMIT 1`,[projectId,cycle,rev,rev]);
+  if(humanRows<robustConfirmed||(humanRows+humanScreenRows)<humanTargets||unfinishedHuman){
     if(!(await jobExists(env,projectId,'finalize_recompute'))) await enqueue(env,projectId,'finalize_recompute',{},80);
     await setStage(env,p,'recompute');
     return {stage:'recompute_finalize'};
@@ -389,7 +414,10 @@ async function execute(env,job){
     }
     case 'advance_project': return advanceProject(env,id);
     case 'validate_project': { const r=await validateProject(env,id); await enqueueOnce(env,id,'advance_project',{},98,0); return r; }
-    case 'fit_reviewer': return fitReviewerModel(env,id);   // HOLD 시 자기 재예약(900초 폴링) 제거: 새 관측이 오면 API 가 advance 를 깨운다
+    case 'fit_reviewer': {
+      if(payload.evidence_revision!==undefined){const cur=await one(env.DB,'SELECT research_cycle,evidence_revision FROM projects WHERE id=?',[id]);if(Number(cur?.evidence_revision)!==Number(payload.evidence_revision)||Number(cur?.research_cycle)!==Number(payload.research_cycle))return {skipped:'superseded_evidence_revision'};}
+      const r=await fitReviewerModel(env,id);if(r.status!=='HOLD')await enqueueOnce(env,id,'advance_project',{},98);return r;
+    }   // HOLD 시 자기 재예약(900초 폴링) 제거: 새 관측이 오면 API 가 advance 를 깨운다
     case 'recompute_project': return enqueueRecompute(env,id);
     case 'finalize_recompute': { const r=await finalizeRecompute(env,id); await enqueueOnce(env,id,'advance_project',{},98,0); return r; }
     case 'approve_project': return approveProject(env,id);
@@ -479,7 +507,10 @@ export async function scheduleAll(env,{process=true}={}){
       OR EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=p.id AND c.research_cycle=p.research_cycle AND c.status='pending')
       OR EXISTS(SELECT 1 FROM design_candidates c WHERE c.project_id=p.id AND c.research_cycle=p.research_cycle
         AND c.status='confirmed_feasible' AND (NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='historical' AND r.evidence_revision=p.evidence_revision)
-          OR NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=p.evidence_revision))))
+          OR NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='stress' AND r.evidence_revision=p.evidence_revision)
+          OR NOT EXISTS(SELECT 1 FROM reviewer_models m WHERE m.project_id=p.id AND m.research_cycle=p.research_cycle AND m.evidence_revision=p.evidence_revision)
+          OR NOT EXISTS(SELECT 1 FROM simulation_runs r WHERE r.candidate_id=c.id AND r.phase='recompute' AND r.evidence_revision=p.evidence_revision)
+          OR NOT EXISTS(SELECT 1 FROM validations v WHERE v.candidate_id=c.id AND v.evidence_revision=p.evidence_revision AND v.validation_type IN ('human_recompute','human_screen')))))
     AND (NOT EXISTS(SELECT 1 FROM jobs a WHERE a.project_id=p.id AND a.type='advance_project' AND a.status IN ('queued','running'))
       OR (NOT EXISTS(SELECT 1 FROM jobs b WHERE b.project_id=p.id AND b.type='collect_project' AND b.status IN ('queued','running'))
         AND EXISTS(SELECT 1 FROM data_sources d WHERE d.project_id=p.id AND d.enabled=1 AND COALESCE(d.next_fetch_at,'1970-01-01T00:00:00.000Z')<=?)))

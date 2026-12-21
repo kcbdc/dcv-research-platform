@@ -5,6 +5,10 @@ const HEAVY_EXCLUSIONS = [
   'advance_project','recompute_project','finalize_recompute','approve_project'
 ];
 const HEAVY_EXCLUSION_SQL = HEAVY_EXCLUSIONS.map(x=>`'${x}'`).join(',');
+// A shared transition can be too expensive for the Worker or interrupted by its CPU limit.
+// An aged due shared job must wake the Actions runner even when there are no ordinary heavy jobs.
+const ACTIONS_DUE_SQL=`(type NOT IN (${HEAVY_EXCLUSION_SQL}) OR (type IN ('advance_project','recompute_project','finalize_recompute','approve_project') AND julianday(created_at)<=julianday('now','-5 minutes')))`;
+
 const DISPATCH_LEASE_ID = 'github-dispatch';
 const RUNNER_LEASE_ID = 'research';
 
@@ -29,8 +33,8 @@ export async function githubRunnerStatus(env){
   // a 1-row probe replaces COUNT(*) over every queued heavy job.
   const active=!!(runner?.lease_until&&runner.lease_until>now);
   const heavy=active
-    ? await first(env,`SELECT 1 n,NULL oldest FROM jobs WHERE status='queued' AND run_after<=? AND type NOT IN (${HEAVY_EXCLUSION_SQL}) LIMIT 1`,[now])
-    : await first(env,`SELECT COUNT(*) n,MIN(created_at) oldest FROM jobs WHERE status='queued' AND run_after<=? AND type NOT IN (${HEAVY_EXCLUSION_SQL})`,[now]);
+    ? await first(env,`SELECT 1 n,NULL oldest FROM jobs WHERE status='queued' AND run_after<=? AND ${ACTIONS_DUE_SQL} LIMIT 1`,[now])
+    : await first(env,`SELECT COUNT(*) n,MIN(created_at) oldest FROM jobs WHERE status='queued' AND run_after<=? AND ${ACTIONS_DUE_SQL}`,[now]);
   const dispatch=await first(env,`SELECT lease_until,updated_at FROM external_runner_leases WHERE id=?`,[DISPATCH_LEASE_ID]);
   return {
     configured:!!(c.token&&c.owner&&c.repo&&c.workflow&&c.ref),
@@ -54,7 +58,7 @@ export async function dispatchGithubActionsIfNeeded(env,{force=false,reason='hea
     // Avoid an immediate read-after-write re-query here; Node/D1 adapters and remote
     // replicas can make that redundant check flaky. Cron/API callers still query D1.
     if(!heavyHint){
-      const heavy=await first(env,`SELECT COUNT(*) n,MIN(created_at) oldest FROM jobs WHERE status='queued' AND run_after<=? AND type NOT IN (${HEAVY_EXCLUSION_SQL})`,[now]);
+      const heavy=await first(env,`SELECT COUNT(*) n,MIN(created_at) oldest FROM jobs WHERE status='queued' AND run_after<=? AND ${ACTIONS_DUE_SQL}`,[now]);
       if(Number(heavy?.n||0)===0) return {status:'no_heavy_work'};
     }
     const active=await first(env,`SELECT lease_until FROM external_runner_leases WHERE id=?`,[RUNNER_LEASE_ID]);
@@ -78,13 +82,13 @@ export async function dispatchGithubActionsIfNeeded(env,{force=false,reason='hea
       'x-github-api-version':'2022-11-28'
     },body:JSON.stringify({ref:c.ref,inputs:{}})});
   }catch(error){
-    await run(env,`UPDATE external_runner_leases SET lease_until=?,updated_at=? WHERE id=? AND token=?`,[nowIso(),nowIso(),DISPATCH_LEASE_ID,token]);
+    // Keep the bounded dispatch cooldown after failure; Cron may retry next window.
     return {status:'dispatch_network_error',error:String(error?.message||error).slice(0,300)};
   }
   if(response.status===204){
     return {status:'dispatched',reason,cooldown_until:until};
   }
   const body=await response.text().catch(()=>'');
-  await run(env,`UPDATE external_runner_leases SET lease_until=?,updated_at=? WHERE id=? AND token=?`,[nowIso(),nowIso(),DISPATCH_LEASE_ID,token]);
+  // Keep the bounded dispatch cooldown after failure; Cron may retry next window.
   return {status:'dispatch_failed',http_status:response.status,error:body.slice(0,500)};
 }

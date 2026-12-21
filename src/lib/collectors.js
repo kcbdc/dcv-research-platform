@@ -28,7 +28,7 @@ export async function collectProject(env, projectId,{dueOnly=false}={}){
   for(const s of sources){
     try{
       if(s.kind==='official_connector'){
-        const or=await collectOfficialSource(env,projectId,s); inserted+=Number(or.inserted||0); continue;
+        const or=await collectOfficialSource(env,projectId,s); inserted+=Number(or.inserted||0);if(or.degraded)errors.push({source:s.name,...or.error}); continue;
       }
       if(s.kind==='fdic_sod' || s.kind==='fdic_financials'){
         const fr=await collectFdicSource(env,projectId,s);
@@ -71,6 +71,7 @@ export async function collectProject(env, projectId,{dueOnly=false}={}){
       {const ts=nowIso();await run(env.DB,`UPDATE data_sources SET last_fetched_at=?,last_status='ok',next_fetch_at=strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || cadence_minutes || ' minutes')) WHERE id=?`,[ts,ts,s.id]);}
     }catch(e){
       errors.push({source:s.name,error:String(e)});
+      if(s.kind==='official_connector')continue; // official connector owns status, retry time and last-success metadata
       {const ts=nowIso();await run(env.DB,`UPDATE data_sources SET last_fetched_at=?,last_status=?,next_fetch_at=strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || cadence_minutes || ' minutes')) WHERE id=?`,[ts,`error:${String(e).slice(0,120)}`,ts,s.id]);}
     }
   }

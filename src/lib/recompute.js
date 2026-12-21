@@ -18,22 +18,25 @@ export async function enqueueRecompute(env,projectId){
 export async function finalizeRecompute(env,projectId){
   const p=await one(env.DB,`SELECT research_cycle,evidence_revision FROM projects WHERE id=?`,[projectId]); const cycle=Number(p?.research_cycle||1),rev=Number(p?.evidence_revision||0);
   const ids=await all(env.DB,`SELECT c.id id FROM design_candidates c WHERE c.project_id=? AND c.research_cycle=? AND c.status='confirmed_feasible'`,[projectId,cycle]);
-  const robust=new Set((await all(env.DB,`SELECT DISTINCT v.candidate_id id FROM validations v JOIN design_candidates c ON c.id=v.candidate_id WHERE v.project_id=? AND c.research_cycle=? AND v.validation_type='robust' AND v.status='CONFIRM' AND v.evidence_revision=?`,[projectId,cycle,rev])).map(x=>x.id));  // same scope as orchestrator robustConfirmed (keeps finalize/advance counts aligned)
+  const robust=new Set((await all(env.DB,`SELECT DISTINCT v.candidate_id id FROM validations v JOIN design_candidates c ON c.id=v.candidate_id WHERE v.project_id=? AND c.research_cycle=? AND v.validation_type='robust' AND v.status='CONFIRM' AND v.evidence_revision=? AND NOT EXISTS(SELECT 1 FROM validations x WHERE x.candidate_id=v.candidate_id AND x.validation_type=v.validation_type AND x.evidence_revision=v.evidence_revision AND (x.created_at>v.created_at OR (x.created_at=v.created_at AND x.id>v.id)))`,[projectId,cycle,rev])).map(x=>x.id));  // same scope as orchestrator robustConfirmed (keeps finalize/advance counts aligned)
   // 후보마다 recompute 실행 1건을 조회하던 N+1 루프 → 프로젝트 단위 1회 조회 후 후보별 최신값 선택
   const runs=await all(env.DB,`SELECT candidate_id,result_json FROM simulation_runs WHERE project_id=? AND phase='recompute' AND evidence_revision=? ORDER BY created_at DESC`,[projectId,rev]);
   const latest=new Map(); for(const r of runs) if(!latest.has(r.candidate_id)) latest.set(r.candidate_id,r);
   // Idempotent: a candidate that already has its current-revision verdict is only rewritten when a recompute run changes it.
-  const prior=await all(env.DB,`SELECT candidate_id,validation_type,status FROM validations WHERE project_id=? AND evidence_revision=? AND validation_type IN ('human_recompute','human_screen') ORDER BY created_at DESC`,[projectId,rev]);
-  const have=new Map(); for(const v of prior){const k=v.candidate_id+'|'+v.validation_type; if(!have.has(k))have.set(k,v.status);}
+  const prior=await all(env.DB,`SELECT candidate_id,validation_type,status,result_json FROM validations WHERE project_id=? AND evidence_revision=? AND validation_type IN ('human_recompute','human_screen') ORDER BY created_at DESC`,[projectId,rev]);
+  const have=new Map(); for(const v of prior){const k=v.candidate_id+'|'+v.validation_type; if(!have.has(k))have.set(k,v);}
   let confirmed=0,rejected=0,hold=0,screened=0; const stmts=[],ts=nowIso();
   for(const x of ids){
     const r=latest.get(x.id)||null;
+    if(!r)continue; // incomplete candidates remain pending, not a recorded recomputation verdict
     const ev=r?safeJson(r.result_json,{}):null;
     const status=!ev?'HOLD':ev.classification==='FEASIBLE'?'CONFIRM':ev.classification==='INFEASIBLE'?'REJECT':'HOLD';
     const type=robust.has(x.id)?'human_recompute':'human_screen';
-    const prev=have.get(x.id+'|'+type);
-    if(prev!==undefined&&(!r||prev===status)){ // nothing new to record
-      if(type==='human_recompute'){if(prev==='CONFIRM')confirmed++;else if(prev==='REJECT')rejected++;else hold++;}
+    const prev=have.get(x.id+'|'+type),prevDetail=safeJson(prev?.result_json,{});
+    // A placeholder HOLD written before a run existed is not a completed result.
+    // Only coalesce if both the verdict and the actual classification/model agree.
+    if(prev&&prev.status===status&&prevDetail.classification===(ev?.classification||null)&&prevDetail.reviewer_model_id===(ev?.reviewer_model_id||null)){
+      if(type==='human_recompute'){if(prev.status==='CONFIRM')confirmed++;else if(prev.status==='REJECT')rejected++;else hold++;}
       continue;
     }
     if(type==='human_recompute'){if(status==='CONFIRM')confirmed++;else if(status==='REJECT')rejected++;else hold++;}

@@ -15,7 +15,7 @@ export function diagnoseD1(status,json){
  // operators can tell a schema bug from a quota stop. Anything token-like is masked.
  // Only database-engine messages are kept, never for auth/lookup failures (those may echo credentials).
  const d1Message=[401,403,404].includes(status)?'':errors.map(e=>String(e.message||'')).filter(m=>/SQLITE|D1_|no such|constraint|exceeded|limit|syntax|too many|too big|overloaded|reset/i.test(m)).join(' | ').replace(/[A-Za-z0-9_-]{32,}/g,'[masked]').slice(0,240);
- if(/exceeded|daily limit|rows (read|written)|quota/i.test(d1Message)&&code==='D1_REQUEST_FAILED'){code='D1_DAILY_LIMIT';message='D1 plan limit reached (rows read/written per day). Work resumes after the 00:00 UTC reset; jobs are deferred, not failed.';}
+ if(/(?:daily|per day|24.hour).*(?:limit|quota|rows)|(?:limit|quota|rows).*(?:daily|per day|24.hour)/i.test(d1Message)&&code==='D1_REQUEST_FAILED'){code='D1_DAILY_LIMIT';message='D1 plan limit reached (rows read/written per day). Work resumes after the 00:00 UTC reset; jobs are deferred, not failed.';}
  return new RunnerError(code,message,{http_status:status,cloudflare_codes:codes,d1_message:d1Message||undefined});
 }
 export function safeDiagnostic(error){
@@ -41,4 +41,14 @@ export function runnerCredentials(input,expectedId){
  if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(databaseId))throw new RunnerError('DATABASE_ID_INVALID','CF_D1_DATABASE_ID must contain a D1 UUID, without URL or quotation marks.');
  if(databaseId!==expectedId)throw new RunnerError('DATABASE_BINDING_MISMATCH','CF_D1_DATABASE_ID does not match wrangler.jsonc. Preserve the platform DB binding.');
  return {accountId,databaseId,token,aiToken};
+}
+
+// These indexes are required by targeted matrix probes. A stale migration ledger
+// must not silently fall back to scanning the whole audit/run table.
+export const MATRIX_HOT_INDEXES=['idx_audit_project_action_time','idx_runs_project_candidate_phase_created','idx_runs_project_revision_phase','idx_validations_candidate_revision_type_created'];
+export async function preflightMatrixIndexes(DB){
+ const r=await DB.prepare(`SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_audit_project_action_time','idx_runs_project_candidate_phase_created','idx_runs_project_revision_phase','idx_validations_candidate_revision_type_created')`).all();
+ const found=new Set((r.results||[]).map(x=>x.name)),missing=MATRIX_HOT_INDEXES.filter(x=>!found.has(x));
+ if(missing.length)throw new RunnerError('D1_HOT_INDEX_MISSING','Required matrix hot index is missing. Apply the idempotent migration 0047 before running compute.',{missing_indexes:missing});
+ return {indexes:MATRIX_HOT_INDEXES.length};
 }

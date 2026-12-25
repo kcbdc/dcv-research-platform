@@ -9,7 +9,7 @@ try{
  const report=await readStallDiagnostics(DB);
  const content=JSON.stringify({...report,d1_api_calls:DB.calls,d1_rows_read:DB.rowsRead},null,2);
  console.log(content);
- if(process.env.GITHUB_STEP_SUMMARY)fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## DCV read-only stall diagnostics (v1.0.3)\n~~~json\n'+content+'\n~~~\n');
+ if(process.env.GITHUB_STEP_SUMMARY)fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## DCV read-only stall diagnostics (v1.0.4)\n~~~json\n'+content+'\n~~~\n');
 }catch(error){
  const d=safeDiagnostic(error);console.error(JSON.stringify(d));
  if(process.env.GITHUB_STEP_SUMMARY)fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## DCV diagnostic failed\n~~~json\n'+JSON.stringify(d,null,2)+'\n~~~\n');

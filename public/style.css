@@ -1264,3 +1264,6 @@ html,body{overflow-x:clip!important}
 .funnel-step.funnel-hold{background:repeating-linear-gradient(135deg,#fef3c7,#fef3c7 10px,#fde68a 10px,#fde68a 20px)!important;color:#713f12!important;border:1px solid #f59e0b;box-shadow:none!important}
 .funnel-step.funnel-hold small{color:#78350f!important}
 .funnel-step.funnel-blocked{background:repeating-linear-gradient(135deg,#e9e7f2,#e9e7f2 8px,#dedaec 8px,#dedaec 16px)!important;color:#4b4670!important;box-shadow:none!important;border:1px dashed #b3acd1}
+
+/* v1.0.4: every line of the work status is a separate answer; never hide it behind an inner scroll */
+#workStatus.fdic-status{max-height:none!important;overflow:visible!important;font-family:inherit}

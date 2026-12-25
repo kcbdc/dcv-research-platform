@@ -21,10 +21,14 @@ function normalizeRows(source, body, contentType){
   return Array.isArray(arr)?arr:[arr ?? data];
 }
 
-export async function collectProject(env, projectId,{dueOnly=false}={}){
+// `kinds` / `connectorIds` select the requested sources explicitly. A manual FDIC request or a Worker hand-off must
+// not be answered by whichever unrelated source happens to be due first.
+export async function collectProject(env, projectId,{dueOnly=false,kinds=null,connectorIds=null}={}){
+  const only=(column,values)=>Array.isArray(values)&&values.length?` AND ${column} IN (${values.map(()=>'?').join(',')})`:'';
+  const targetSql=only('kind',kinds)+only('connector_id',connectorIds),targetBinds=[...(kinds||[]),...(connectorIds||[])];
   const dueSql=dueOnly?"AND COALESCE(next_fetch_at,'1970-01-01T00:00:00.000Z')<=?":'';
-  const sources=await all(env.DB, `SELECT * FROM data_sources WHERE project_id=? AND enabled=1 ${dueSql} ORDER BY COALESCE(next_fetch_at,'1970-01-01T00:00:00.000Z'),id LIMIT ${env.EXTERNAL_RUNTIME==='github-actions'?1:2}`, dueOnly?[projectId,nowIso()]:[projectId]);
-  let inserted=0, empiricalRows=0, errors=[];
+  const sources=await all(env.DB, `SELECT * FROM data_sources WHERE project_id=? AND enabled=1 ${dueSql}${targetSql} ORDER BY COALESCE(next_fetch_at,'1970-01-01T00:00:00.000Z'),id LIMIT ${env.EXTERNAL_RUNTIME==='github-actions'?1:2}`, [projectId,...(dueOnly?[nowIso()]:[]),...targetBinds]);
+  let inserted=0, empiricalRows=0, partial=false, errors=[];
   for(const s of sources){
     try{
       if(s.kind==='official_connector'){
@@ -32,9 +36,11 @@ export async function collectProject(env, projectId,{dueOnly=false}={}){
       }
       if(s.kind==='fdic_sod' || s.kind==='fdic_financials'){
         const fr=await collectFdicSource(env,projectId,s);
-        inserted+=Number(fr.inserted||0);
+        inserted+=Number(fr.inserted||0); if(fr.partial)partial=true;
         if(fr.errors?.length) errors.push(...fr.errors.map(x=>({source:s.name,...x})));
-        {const ts=nowIso();await run(env.DB,`UPDATE data_sources SET last_fetched_at=?,last_status=?,next_fetch_at=CASE WHEN ? THEN ? ELSE strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || MAX(COALESCE(cadence_minutes,60),CASE kind WHEN 'fdic_sod' THEN 43200 WHEN 'fdic_financials' THEN 10080 ELSE 60 END) || ' minutes')) END WHERE id=?`,[fr.partial?null:ts,fr.partial?'partial:resume_next_tick':fr.errors?.length?`partial:${fr.errors.length}`:'ok',fr.partial?1:0,ts,ts,s.id]);}
+        // A manual pass continues through its own follow-up job; keep periodic refreshes off this cursor meanwhile
+        // (30 minutes later they resume the pass if that follow-up was lost).
+        {const ts=nowIso(),resume=kinds?new Date(Date.now()+1800000).toISOString():ts;await run(env.DB,`UPDATE data_sources SET last_fetched_at=COALESCE(?,last_fetched_at),last_status=?,next_fetch_at=CASE WHEN ? THEN ? ELSE strftime('%Y-%m-%dT%H:%M:%fZ',datetime(?,'+' || MAX(COALESCE(cadence_minutes,60),CASE kind WHEN 'fdic_sod' THEN 43200 WHEN 'fdic_financials' THEN 10080 ELSE 60 END) || ' minutes')) END WHERE id=?`,[fr.partial?null:ts,fr.partial?'partial:resume_next_tick':fr.errors?.length?`partial:${fr.errors.length}`:'ok',fr.partial?1:0,resume,ts,s.id]);}
         continue;
       }
       const headers=safeJson(s.headers_json,{});
@@ -77,5 +83,5 @@ export async function collectProject(env, projectId,{dueOnly=false}={}){
   }
   // v0.10.14: an empty due-scan is not an event (was ~1,600 audit rows / 2 days).
   if(sources.length||errors.length)await audit(env,projectId,'agent','collect.complete','project',projectId,{inserted,empiricalRows,errors});
-  return {inserted,empiricalRows,errors,sources:sources.length};
+  return {inserted,empiricalRows,errors,partial,sources:sources.length};
 }

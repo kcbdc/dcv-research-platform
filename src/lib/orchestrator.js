@@ -18,6 +18,7 @@ import { compareStudy } from './crosscase.js';
 import { refitEmpiricalCalibration, seedBundledEmpiricalPanel } from './empirical.js';
 import { approvalGates, registerEvidence, isHumanFrozen, flushDeferredHumanEvidence } from './evidence.js';
 import {syncReplicationStatus} from './replication.js';
+import { githubRunnerStatus } from './github_dispatch.js';
 import { buildThesisSnapshot } from './thesis_snapshot.js';
 import { refreshValidationMatrix, staleMatrixCandidates } from './validation_matrix.js';
 
@@ -390,7 +391,13 @@ async function execute(env,job){
     case 'research_confirm_final': return executeFinal(env,id,payload.hash);
     case 'seed_empirical_panel': return seedBundledEmpiricalPanel(env,id);
     case 'define_project': { const r=await defineProject(env,id); if(r.status==='CONFIRM') await enqueue(env,id,'collect_project',{},20); return r; }
-    case 'collect_project': { if(await isHumanFrozen(env,id)) return {skipped:'human_freeze_active'}; const r=await collectProject(env,id,{dueOnly:!!payload.refresh}); let ev=null; if(Number(r.inserted||0)+Number(r.empiricalRows||0)>0) ev=await registerEvidence(env,id,{kind:Number(r.empiricalRows||0)>0?'EMPIRICAL_EPISODE':'EXTERNAL_DATA',source:'scheduled_collector',detail:{inserted:r.inserted,empiricalRows:r.empiricalRows}}); if(ev?.deferred) return {...r,deferred:true}; if(Number(r.empiricalRows||0)>0) await enqueueOnce(env,id,'refit_empirical',{},22);
+    case 'collect_project': { if(await isHumanFrozen(env,id)) return {skipped:'human_freeze_active'}; const kinds=Array.isArray(payload.kinds)&&payload.kinds.length?payload.kinds:null,connectorIds=Array.isArray(payload.connector_ids)&&payload.connector_ids.length?payload.connector_ids:null;
+      // Targeted requests run now; next_fetch_at only throttles the periodic refresh.
+      const r=await collectProject(env,id,{dueOnly:!!payload.refresh&&!kinds&&!connectorIds,kinds:kinds?[kinds[0]]:null,connectorIds});
+      // One FDIC episode per job keeps each job inside the D1 budget. Continue the same request until every kind has
+      // completed a pass. A source error never repeats the same episode here: the next kind proceeds instead.
+      if(kinds){const rest=r.partial&&!r.errors.length?kinds:kinds.slice(1);if(rest.length)await enqueue(env,id,'collect_project',{...payload,kinds:rest},25);}
+      let ev=null; if(Number(r.inserted||0)+Number(r.empiricalRows||0)>0) ev=await registerEvidence(env,id,{kind:Number(r.empiricalRows||0)>0?'EMPIRICAL_EPISODE':'EXTERNAL_DATA',source:'scheduled_collector',detail:{inserted:r.inserted,empiricalRows:r.empiricalRows}}); if(ev?.deferred) return {...r,deferred:true}; if(Number(r.empiricalRows||0)>0) await enqueueOnce(env,id,'refit_empirical',{},22);
       // 주기 갱신(refresh)에서 새로 들어온 행이 없으면 측정 → 후보 재시드 연쇄를 건너뛴다. 최초 실행은 항상 진행.
       if(!(payload.refresh && Number(r.inserted||0)===0 && Number(r.empiricalRows||0)===0)) await enqueue(env,id,'measure_project',{},30);
       return r; }
@@ -426,6 +433,29 @@ async function execute(env,job){
     case 'compare_study': return compareStudy(env,payload.study_id);
     default: throw new Error(`unknown_job:${job.type}`);
   }
+}
+
+export const FDIC_KINDS=Object.freeze(['fdic_financials','fdic_sod']);
+// Manual FDIC request. enqueueOnce() coalesces by job type only, so a generic refresh already in the queue silently
+// swallowed the request; look for an FDIC request instead.
+export async function requestFdicCollection(env,projectId){
+  const active=await one(env.DB,`SELECT id,status FROM jobs WHERE project_id=? AND type='collect_project' AND status IN ('queued','running') AND json_extract(payload_json,'$.fdic_manual')=1 AND json_extract(payload_json,'$.kinds') IS NOT NULL LIMIT 1`,[projectId]);
+  if(active)return {status:'already_queued',job_id:active.id,job_status:active.status};
+  return {status:'queued',job_id:await enqueue(env,projectId,'collect_project',{refresh:true,fdic_manual:true,kinds:[...FDIC_KINDS]},20)};
+}
+
+const WORK_TYPES=['advance_project','collect_project','generate_report'];
+// Queue rows are recreated every few minutes, so "queued" alone never says whether earlier work finished.
+// Report the active job together with the most recent completion and failure of each kind of work.
+export async function workStatus(env,projectId){
+  const rows=await all(env.DB,`SELECT type,CASE WHEN json_extract(payload_json,'$.fdic_manual')=1 THEN 1 ELSE 0 END fdic,status,COUNT(*) n,attempts,last_error,created_at,run_after,MAX(updated_at) updated_at
+    FROM jobs WHERE project_id=? AND type IN (${WORK_TYPES.map(()=>'?').join(',')}) AND status IN ('queued','running','done','failed') GROUP BY type,fdic,status`,[projectId,...WORK_TYPES]);
+  const brief=r=>r?{status:r.status,count:Number(r.n||0),attempts:Number(r.attempts||0),last_error:r.last_error||null,created_at:r.created_at,run_after:r.run_after,updated_at:r.updated_at}:null;
+  const pickWork=(type,fdic=0)=>{const xs=rows.filter(r=>r.type===type&&Number(r.fdic)===fdic),by=s=>brief(xs.find(r=>r.status===s));
+    return {active:by('running')||by('queued'),last_done:by('done'),last_failed:by('failed')};};
+  const report=await one(env.DB,`SELECT created_at,research_cycle,evidence_revision,stale_at FROM reports WHERE project_id=? ORDER BY created_at DESC LIMIT 1`,[projectId]);
+  let runner=null;try{runner=await githubRunnerStatus(env);}catch(_){}
+  return {advance:pickWork('advance_project'),fdic:pickWork('collect_project',1),collect:pickWork('collect_project',0),report_job:pickWork('generate_report'),report:report||null,runner,executor:env.COMPUTE_EXECUTOR||'cloudflare',checked_at:nowIso()};
 }
 
 export async function processJobs(env){

@@ -1,4 +1,4 @@
-import { all, one, run, audit } from './db.js';
+import { all, one, run, audit, enqueueMany } from './db.js';
 import { nowIso, uid, safeJson } from './util.js';
 import { refreshOfficialMappings, getOfficialMappings } from './official_mapping.js';
 import { githubRunnerStatus } from './github_dispatch.js';
@@ -18,10 +18,13 @@ export const OFFICIAL_CONNECTORS={
   bojo_openapi:{id:'bojo_openapi',name:'보조금통합포털(e나라도움) Open API',case_layer:'B',data_role:'subsidy_execution',kind:'official_connector',cadence_minutes:1440,url:'https://www.bojo.go.kr',requires_secret:true,secret_name:'BOJO_API_KEY',default_config:{status:'READY',endpoint_url:'https://apis.data.go.kr/1051000/MoefOpenAPI/T_OPD_PRMSCT_SBBGST',auth_query_name:'serviceKey',rows_path:'response.body.items.item',metric_code:'bojo.budget.by_sector',period_path:'BSNSYEAR',value_path:'BGAMT',series_key_fields:['REALM_CODE','SECT_CODE'],query:{resultType:'json',bsnsyear:'2021',pageNo:1,numOfRows:10},unit:'source_reported_budget_unit',jurisdiction:'KR'}}
 };
 
-function csvRows(text){
+function csvRecords(text){
   const rows=[];let row=[],cur='',q=false;
   for(let i=0;i<text.length;i++){const c=text[i];if(c==='"'){if(q&&text[i+1]==='"'){cur+='"';i++;}else q=!q;}else if(c===','&&!q){row.push(cur);cur='';}else if((c==='\n'||c==='\r')&&!q){if(c==='\r'&&text[i+1]==='\n')i++;row.push(cur);cur='';if(row.some(x=>x!==''))rows.push(row);row=[];}else cur+=c;}
-  if(cur||row.length){row.push(cur);rows.push(row);} if(rows.length<2)return [];
+  if(cur||row.length){row.push(cur);rows.push(row);}return rows;
+}
+function csvRows(text){
+  const rows=csvRecords(text);if(rows.length<2)return [];
   const h=rows[0].map(x=>x.trim()); return rows.slice(1).map(r=>Object.fromEntries(h.map((k,i)=>[k,r[i]??''])));
 }
 function pathGet(o,p){if(!p)return o;return String(p).split('.').reduce((a,k)=>a?.[k],o);}
@@ -79,6 +82,75 @@ async function collectBis(cfg){
   const parts=await Promise.all((cfg.series||[]).map(async s=>{const {text}=await responseText(bisUrl(cfg,s),{...SDMX_FETCH,headers:{Accept:'application/vnd.sdmx.data+csv;version=1.0.0'}});const out=[];for(const r of csvRows(text)){const period=sdmxPeriod(r),v=sdmxValue(r);if(!period||v==null)continue;out.push({jurisdiction:s.jurisdiction||pick(r,['REPORTING_COUNTRY','REF_AREA'])||null,metric_code:s.metric_code||'bis.series',series_key:s.key,period,value_num:v,unit:sdmxUnit(r,s.unit_hint),dimensions:r,payload:r});}return out;}));
   return parts.flat();
 }
+// Official BIS bulk file for the same dataflow (data.bis.org/bulkdownload). It is served separately from the SDMX API and
+// stays available while stats.bis.org is down. Only the Actions runner uses it: unzipping does not fit the Worker CPU limit.
+export const BIS_BULK_VIA='bis_bulk_csv';
+const BIS_BULK_MAX_BYTES=80*1024*1024;
+const bisBulkUrl=cfg=>`https://data.bis.org/static/bulk/${encodeURIComponent(cfg.dataset||'WS_CPMI_CASHLESS')}_csv_flat.zip`;
+async function unzipFirstCsv(buffer){
+  const v=new DataView(buffer),u16=o=>v.getUint16(o,true),u32=o=>v.getUint32(o,true);
+  let end=-1;for(let i=buffer.byteLength-22;i>=Math.max(0,buffer.byteLength-65557);i--)if(u32(i)===0x06054b50){end=i;break;}
+  if(end<0)throw new Error('BIS_BULK_NOT_A_ZIP');
+  let p=u32(end+16);
+  for(let k=0;k<u16(end+10);k++){
+    if(u32(p)!==0x02014b50)throw new Error('BIS_BULK_ZIP_DIRECTORY');
+    const method=u16(p+10),size=u32(p+20),nameLen=u16(p+28),local=u32(p+42),name=new TextDecoder().decode(new Uint8Array(buffer,p+46,nameLen));
+    if(/\.csv$/i.test(name)){
+      const start=local+30+u16(local+26)+u16(local+28),body=new Blob([new Uint8Array(buffer,start,size)]);
+      if(method===0)return body.stream();
+      if(method!==8)throw new Error(`BIS_BULK_ZIP_METHOD:${method}`);
+      return body.stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    }
+    p+=46+nameLen+u16(p+30)+u16(p+32);
+  }
+  throw new Error('BIS_BULK_CSV_MISSING');
+}
+async function eachLine(stream,onLine){
+  const reader=stream.pipeThrough(new TextDecoderStream()).getReader();let rest='';
+  for(;;){const {value,done}=await reader.read();if(done)break;const parts=(rest+value).split('\n');rest=parts.pop();for(const x of parts)onLine(x.replace(/\r$/,''));}
+  if(rest)onLine(rest.replace(/\r$/,''));
+}
+// SDMX-CSV with labels: headers are "ID:Label", coded cells are "CODE: Label", and the dimensions sit between ACTION and
+// TIME_PERIOD in key order. Every configured series must be found, otherwise the refresh fails instead of being partial.
+async function collectBisBulk(cfg){
+  const url=bisBulkUrl(cfg),host=new URL(url).hostname;let r;
+  try{r=await fetch(url,{headers:{'User-Agent':'dcv-research-platform/1.0','Accept':'application/zip, */*'},signal:AbortSignal.timeout(90000)});}
+  catch(e){throw new Error(`FETCH_FAILED:${host}:${String(e?.message||e).slice(0,120)}`);}
+  if(!r.ok)throw new Error(`HTTP_${r.status}:${host}:bulk_csv`);
+  if(Number(r.headers.get('content-length')||0)>BIS_BULK_MAX_BYTES)throw new Error('BIS_BULK_TOO_LARGE');
+  const code=x=>String(x??'').split(':')[0].trim(),wanted=new Map((cfg.series||[]).map(s=>[s.key,s]));
+  const areas=[...new Set([...wanted.keys()].map(k=>k.split('.')[1]).filter(Boolean))],out=[],found=new Set();
+  const year=x=>String(x||'').slice(0,4);
+  let header=null,ids=null,dims=null;
+  await eachLine(await unzipFirstCsv(await r.arrayBuffer()),line=>{
+    if(!header){header=line.replace(/^\uFEFF/,'');ids=(csvRecords(header)[0]||[]).map(code);const a=ids.indexOf('ACTION'),t=ids.indexOf('TIME_PERIOD');
+      if(a<0||t<=a+1||!ids.includes('OBS_VALUE'))throw new Error('BIS_BULK_SCHEMA_MISMATCH');dims=[a+1,t];return;}
+    if(!areas.some(x=>line.includes(x)))return;
+    const cells=csvRecords(line)[0]||[],key=cells.slice(...dims).map(code).join('.'),s=wanted.get(key);if(!s)return;
+    const row=Object.fromEntries(ids.map((id,i)=>[id,id==='OBS_VALUE'||id==='TIME_PERIOD'?String(cells[i]??'').trim():code(cells[i])])),period=sdmxPeriod(row),v=sdmxValue(row);
+    if(!period||v==null||(cfg.start_period&&year(period)<year(cfg.start_period))||(cfg.end_period&&year(period)>year(cfg.end_period)))return;
+    found.add(key);const payload={...row,_via:BIS_BULK_VIA};
+    out.push({jurisdiction:s.jurisdiction||null,metric_code:s.metric_code||'bis.series',series_key:s.key,period,value_num:v,unit:sdmxUnit(row,s.unit_hint),dimensions:payload,payload});
+  });
+  const missing=[...wanted.keys()].filter(k=>!found.has(k));
+  if(missing.length)throw new Error(`BIS_BULK_SERIES_NOT_FOUND:${missing.join(',')}`);
+  return out;
+}
+// A file whose values contradict what the API already delivered must not replace it.
+async function assertBulkMatchesStored(env,source,rows){
+  const prior=new Map((await all(env.DB,`SELECT series_key,period,value_num FROM official_observations WHERE source_id=?`,[source.id])).map(x=>[`${x.series_key}|${x.period}`,Number(x.value_num)]));
+  const overlap=rows.filter(x=>prior.has(`${x.series_key}|${x.period}`));if(!overlap.length)return;
+  const same=overlap.filter(x=>{const p=prior.get(`${x.series_key}|${x.period}`);return Math.abs(p-x.value_num)<=1e-6*Math.max(1,Math.abs(p));}).length;
+  if(same/overlap.length<0.5)throw new Error(`BIS_BULK_MISMATCH:${same}/${overlap.length}`);
+}
+async function collectBisWithFallback(env,cfg,source){
+  try{return {rows:await collectBis(cfg),meta:{via:'sdmx_api'}};}
+  catch(e){
+    if(env.EXTERNAL_RUNTIME!=='github-actions'||!isTransientGatewayError(e))throw e;
+    try{const rows=await collectBisBulk(cfg);await assertBulkMatchesStored(env,source,rows);return {rows,meta:{via:BIS_BULK_VIA,api_error:String(e?.message||e).slice(0,160)}};}
+    catch(b){throw new Error(`${String(e?.message||e).slice(0,220)} | bulk: ${String(b?.message||b).slice(0,200)}`);}
+  }
+}
 function ecbUrl(cfg,s){const q=new URLSearchParams({format:'csvdata'});if(cfg.start_period)q.set('startPeriod',cfg.start_period);if(cfg.end_period)q.set('endPeriod',cfg.end_period);return `https://data-api.ecb.europa.eu/service/data/SUP/${s.key}?${q}`;}
 async function collectEcb(cfg){
   const parts=await Promise.all((cfg.series||[]).map(async s=>{const {text}=await responseText(ecbUrl(cfg,s),{...SDMX_FETCH,headers:{Accept:'text/csv'}});const out=[];for(const r of csvRows(text)){const period=sdmxPeriod(r),v=sdmxValue(r);if(!period||v==null)continue;out.push({jurisdiction:s.jurisdiction||pick(r,['REF_AREA'])||null,metric_code:s.metric_code||'ecb.sup.series',series_key:s.key,period,value_num:v,unit:sdmxUnit(r,s.unit_hint),dimensions:r,payload:r});}return out;}));
@@ -131,6 +203,9 @@ export async function enableOfficialConnector(env,projectId,connectorId,config={
   const id=uid('source');await run(env.DB,`INSERT INTO data_sources(id,project_id,name,kind,url,method,headers_json,mapping_json,enabled,cadence_minutes,created_at,connector_id,case_layer,data_role,config_json,last_record_count,next_fetch_at,coverage_json) VALUES(?,?,?,?,?,'GET','{}','{}',?, ?,?,?,?,?,?,0,?,'{}')`,[id,projectId,d.name,'official_connector',d.url,sourceEnabled,d.cadence_minutes,ts,d.id,d.case_layer,d.data_role,JSON.stringify(merged),sourceEnabled?ts:null]);await audit(env,projectId,'user','official_source.enabled','data_source',id,{connector_id:d.id,case_layer:d.case_layer,data_role:d.data_role,config_status:merged.status||'READY'});return{id,created:true,config_status:merged.status||'READY'};
 }
 
+// The API and the bulk file describe one observation with different metadata columns. Switching between them is not new
+// evidence, so an unchanged value and unit is left untouched.
+const bulkMarked=json=>String(json||'').includes(`"_via":"${BIS_BULK_VIA}"`);
 async function upsertObservations(env,projectId,source,rows){
   if(!rows.length)return 0;const ts=nowIso();
   // D1 N+1 제거: incoming row마다 SELECT 1회 + UPSERT 1회를 수행하던 구조를 source 단위 1회 prefetch + 변경행 batch write로 변경.
@@ -138,7 +213,7 @@ async function upsertObservations(env,projectId,source,rows){
   const keyOf=x=>`${x.series_key}|${x.period}|${String(x.jurisdiction??'')}|${x.metric_code}`;
   const prior=new Map(existing.map(x=>[keyOf(x),x])),stmts=[];
   for(const x0 of rows){const x={...x0,jurisdiction:String(x0.jurisdiction??'')},payload=JSON.stringify(x.payload||{}),vtext=x.value_text??null,p=prior.get(keyOf(x));
-    if(p&&Number(p.value_num)===Number(x.value_num)&&String(p.value_text??'')===String(vtext??'')&&String(p.unit??'')===String(x.unit??'')&&String(p.payload_json??'')===payload)continue;
+    if(p&&Number(p.value_num)===Number(x.value_num)&&String(p.value_text??'')===String(vtext??'')&&String(p.unit??'')===String(x.unit??'')&&(String(p.payload_json??'')===payload||bulkMarked(p.payload_json)!==bulkMarked(payload)))continue;
     stmts.push(env.DB.prepare(`INSERT INTO official_observations(id,project_id,source_id,connector_id,case_layer,jurisdiction,metric_code,series_key,period,value_num,value_text,unit,dimensions_json,payload_json,observed_at,fetched_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,series_key,period,jurisdiction,metric_code) DO UPDATE SET value_num=excluded.value_num,value_text=excluded.value_text,unit=excluded.unit,dimensions_json=excluded.dimensions_json,payload_json=excluded.payload_json,observed_at=excluded.observed_at,fetched_at=excluded.fetched_at`).bind(uid('offobs'),projectId,source.id,source.connector_id,source.case_layer,x.jurisdiction,x.metric_code,x.series_key,x.period,x.value_num,vtext,x.unit||'',JSON.stringify(x.dimensions||{}),payload,x.period,ts));
   }
   for(let i=0;i<stmts.length;i+=80)await env.DB.batch(stmts.slice(i,i+80));
@@ -149,13 +224,13 @@ export async function collectOfficialSource(env,projectId,source){
   const d=OFFICIAL_CONNECTORS[source.connector_id];if(!d)throw new Error(`unknown_connector:${source.connector_id}`);const cfg=safeJson(source.config_json,d.default_config),runId=uid('sync'),started=nowIso();const claim=await run(env.DB,`INSERT INTO official_source_sync_runs(id,project_id,source_id,connector_id,case_layer,started_at,status)
     SELECT ?,?,?,?,?,?,'running' WHERE NOT EXISTS(SELECT 1 FROM official_source_sync_runs WHERE project_id=? AND source_id=? AND status='running' AND started_at>?)`,[runId,projectId,source.id,d.id,d.case_layer,started,projectId,source.id,new Date(Date.now()-300000).toISOString()]);
   if(!Number(claim.meta?.changes||0))return {inserted:0,fetched:0,changed:0,skipped:'collection_in_flight',connector_id:d.id,case_layer:d.case_layer};
-  try{let rows=[],pack=null;if(d.id==='bojo_openapi'&&cfg.endpoint_url?.includes('/T_OPD_PRMSCT_SBBGST')){pack=await collectBojo(env,cfg);rows=pack.rows;}else if(d.id==='bis_cpmi')rows=await collectBis(cfg);else if(d.id==='ecb_supervisory')rows=await collectEcb(cfg);else if(d.id==='bok_ecos'){pack=await collectEcos(env,cfg);rows=pack.rows;}else if(d.id==='openfiscal'){pack=await collectOpenFiscal(env,cfg);rows=pack.rows;}else rows=await collectConfigurable(env,d,cfg);if(!rows.length)throw new Error('NO_DATA_ROWS:check_series_key_and_period');const changed=await upsertObservations(env,projectId,source,rows);
+  try{let rows=[],pack=null;if(d.id==='bojo_openapi'&&cfg.endpoint_url?.includes('/T_OPD_PRMSCT_SBBGST')){pack=await collectBojo(env,cfg);rows=pack.rows;}else if(d.id==='bis_cpmi'){pack=await collectBisWithFallback(env,cfg,source);rows=pack.rows;}else if(d.id==='ecb_supervisory')rows=await collectEcb(cfg);else if(d.id==='bok_ecos'){pack=await collectEcos(env,cfg);rows=pack.rows;}else if(d.id==='openfiscal'){pack=await collectOpenFiscal(env,cfg);rows=pack.rows;}else rows=await collectConfigurable(env,d,cfg);if(!rows.length)throw new Error('NO_DATA_ROWS:check_series_key_and_period');const changed=await upsertObservations(env,projectId,source,rows);
     // A paged Bojo response contains only one page; coverage must describe all
     // unique observations accumulated in D1, not the latest page's ten rows.
     const bojoCoverage=d.id==='bojo_openapi'?await one(env.DB,`SELECT COUNT(*) rows,COUNT(DISTINCT metric_code) metrics,MIN(period) first_period,MAX(period) last_period FROM official_observations WHERE source_id=?`,[source.id]):null;
     const mapping=(d.id==='bis_cpmi'||d.id==='ecb_supervisory')?await refreshOfficialMappings(env,projectId,d.id):{updated:0,mappings:[]};await run(env.DB,`UPDATE official_source_sync_runs SET completed_at=?,status='ok',fetched_rows=?,changed_rows=?,detail_json=? WHERE id=?`,[nowIso(),rows.length,changed,JSON.stringify({connector_id:d.id,connector_meta:pack?.meta||null,mapping_updated:mapping.updated,mappings:mapping.mappings.map(x=>({key:x.mapping_key,status:x.status,period:x.period,value:x.value}))}),runId]);{
       const ts=nowIso(),periods=rows.map(x=>String(x.period||'')).filter(Boolean).sort();
-      const coverage=bojoCoverage||{rows:rows.length,metrics:new Set(rows.map(x=>x.metric_code)).size,first_period:periods[0]||null,last_period:periods.at(-1)||null};
+      const coverage=bojoCoverage||{rows:rows.length,metrics:new Set(rows.map(x=>x.metric_code)).size,first_period:periods[0]||null,last_period:periods.at(-1)||null,...(pack?.meta?.via?{via:pack.meta.via}:{})};
       const bojo=d.id==='bojo_openapi',partial=bojo&&!!pack?.partial;
       // One write commits cursor, coverage and cadence together. Partial pages never mark a
       // full refresh complete; an earlier successful refresh timestamp is retained.
@@ -202,7 +277,8 @@ const ERROR_HINTS=[
   [/DATAGO\[LIMITED_NUMBER_OF_SERVICE_REQUESTS/,'datago_rate_limited','호출 허용량(일/초당)을 초과했습니다(코드 22/23). 잠시 후 또는 호출량 초기화 후 다시 시도하세요.'],
   [/HTTP_(401|403)/,'forbidden','인증 실패 또는 접근 차단입니다. API 키와 서비스 이용 승인 상태를 확인하세요.'],
   [/HTTP_(429)/,'rate_limited','호출 한도를 초과했습니다. 잠시 후 다시 시도하세요.'],
-  [/HTTP_522/,'upstream_timeout','원격 API 연결 시간 초과(HTTP 522)입니다. 기존 수집 데이터는 유지되며 30분 후 자동 재시도됩니다.'],
+  [/\| bulk: /,'upstream_and_bulk_unavailable','원격 통계 API와 공식 bulk 파일을 모두 읽지 못했습니다. 기존 수집 데이터는 유지되며 자동으로 다시 시도합니다.'],
+  [/HTTP_522/,'upstream_timeout','원격 API 연결 시간 초과(HTTP 522)입니다. 기존 수집 데이터는 유지되며 GitHub Actions 러너가 이어서 수집합니다.'],
   [/HTTP_5\d\d/,'upstream_error','상대 서버 오류입니다. 잠시 후 다시 시도하세요.'],
   [/OPENFISCAL:/,'openfiscal_error','열린재정 API가 오류를 반환했습니다. 인증키(Key)와 ACNT_YR 설정을 확인하세요.'],
   [/INVALID_KEY_ENCODING/,'invalid_key_encoding','API 키의 퍼센트 인코딩이 잘못되었습니다. 원본 키 문자열을 그대로 다시 등록하세요.'],
@@ -227,10 +303,10 @@ export async function collectDueOfficialSources(env,{projectId=null,limit=2,forc
   if(projectId){where.push('project_id=?');binds.push(projectId);}
   where.push('project_id NOT IN (SELECT id FROM projects WHERE human_freeze=1)'); // v0.10.12 human freeze
   if(!force){where.push("COALESCE(next_fetch_at,'1970-01-01T00:00:00.000Z')<=?");binds.push(now);}
-  // On gateway failure give Actions the next due window before the Worker tries again.
-  // If Actions is unavailable, the normal inline retry resumes after ten minutes.
+  // On gateway failure the Actions runner gets the next due window before the Worker tries again: it leaves from another
+  // network and, for BIS, can use the bulk file. If Actions is unavailable the inline retry resumes after ten minutes.
   if(!force&&env.COMPUTE_EXECUTOR==='hybrid'&&env.EXTERNAL_RUNTIME!=='github-actions'){
-    where.push("(connector_id<>'bojo_openapi' OR COALESCE(last_status,'') NOT IN ('retry:upstream_unavailable','degraded:upstream_unavailable') OR julianday(next_fetch_at)<=julianday(?))");binds.push(new Date(Date.now()-600000).toISOString());
+    where.push("(COALESCE(last_status,'') NOT IN ('retry:upstream_unavailable','degraded:upstream_unavailable') OR julianday(next_fetch_at)<=julianday(?))");binds.push(new Date(Date.now()-600000).toISOString());
   }
   const order=force?"COALESCE(last_fetched_at,'') ASC,id":"COALESCE(next_fetch_at,'1970-01-01T00:00:00.000Z'),id";
   const sources=await all(env.DB,`SELECT * FROM data_sources WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ?`,[...binds,Math.max(1,Math.min(8,Number(limit)||2))]);
@@ -239,6 +315,15 @@ export async function collectDueOfficialSources(env,{projectId=null,limit=2,forc
     if(attempted.length&&Date.now()-t0>budgetMs){attempted.push({connector_id:src.connector_id,project_id:src.project_id,ok:null,skipped:'time_budget'});continue;}
     try{const r=await collectOfficialSource(env,src.project_id,src);attempted.push({connector_id:src.connector_id,project_id:src.project_id,ok:r.skipped?null:!r.degraded,skipped:r.skipped||undefined,degraded:!!r.degraded,cached:!!r.cached,fetched:r.fetched,inserted:Number(r.inserted||0),partial:!!r.partial,...(r.error?{error:r.error}: {})});}
     catch(e){attempted.push({connector_id:src.connector_id,project_id:src.project_id,ok:false,...explainConnectorError(e)});}
+  }
+  // Hand failed upstreams to Actions as an explicit job. Waiting for its scheduler to notice a due source never worked,
+  // because the five-minute Worker sweep always reached the source first and moved next_fetch_at again.
+  if(env.COMPUTE_EXECUTOR==='hybrid'&&env.EXTERNAL_RUNTIME!=='github-actions'){
+    const failed=new Map();
+    for(const x of attempted)if(x.degraded)failed.set(x.project_id,[...(failed.get(x.project_id)||[]),x.connector_id]);
+    for(const [pid,ids] of failed)for(const id of ids){
+      try{await enqueueMany(env,pid,'collect_project',[{refresh:true,handoff:'worker_gateway_error',connector_ids:[id]}],24);for(const x of attempted)if(x.project_id===pid&&x.connector_id===id)x.handed_off=true;}catch(_){}
+    }
   }
   return {attempted,processed:attempted.filter(x=>x.ok!==null).length};
 }

@@ -9,7 +9,7 @@ import { json, nowIso, uid, safeJson, APP_VERSION } from './lib/util.js';
 import { requireAdmin, routeAccessClass } from './lib/auth.js';
 import { all, one, run, enqueue, enqueueOnce, audit, corePipelineOnActions } from './lib/db.js';
 import { bust } from './lib/memo.js';
-import { processJobs, processFastLane, scheduleAll, advanceProject, sweepDueDurable } from './lib/orchestrator.js';
+import { processJobs, processFastLane, scheduleAll, advanceProject, sweepDueDurable, requestFdicCollection, workStatus } from './lib/orchestrator.js';
 import { dispatchGithubActionsIfNeeded, githubRunnerStatus } from './lib/github_dispatch.js';
 import { generateReport, upgradeStoredReport, patchLiveHumanChecklist, patchLiveOfficialTable, patchLiveHumanPool, patchLegacyMatrixLabels, patchLiveMatrixTable } from './lib/report.js';
 import { buildThesisData, exportCsv, EXPORT_NAMES } from './lib/thesis.js';
@@ -33,6 +33,13 @@ import {buildReviewerGlmmPackage} from './lib/glmm_export.js';
 
 async function bodyJson(request){ try{return await request.json();}catch{return {};} }
 function pathParts(url){ return new URL(url).pathname.split('/').filter(Boolean); }
+
+// Manual actions must wake the runner even when the job already existed (enqueueOnce then skips its own wake-up),
+// and must tell the operator when GitHub rejected the request.
+async function wakeRunner(env,reason){
+  try{return await dispatchGithubActionsIfNeeded(env,{reason,heavyHint:true});}
+  catch(e){return {status:'dispatch_error',error:String(e?.message||e).slice(0,200)};}
+}
 
 // Hybrid self-heal: heavy compute normally belongs to GitHub Actions. If queued work sits
 // untouched while no external runner lease is active, first retry workflow dispatch. When
@@ -281,17 +288,20 @@ async function api(request,env,ctx=null){
 
       return json({project:p,definition:def?{...def,gate:safeJson(def.gate_json,{}),content:safeJson(def.content_json,{}),ai:safeJson(def.ai_note,{})}:null,measurement:meas?{...meas,metrics:safeJson(meas.metrics_json,{}),quality:safeJson(meas.quality_json,{})}:null,candidates:{...counts,regret_meta:regretMeta},approval:app?{...app,basis:safeJson(app.basis_json,{})}:null,stale_approval:staleApproval?{...staleApproval,basis:safeJson(staleApproval.basis_json,{})}:null,approval_gates:gates,reviewer:reviewer?{...reviewer,model:safeJson(reviewer.model_json,{})}:null,reviewer_fit_job:fitRes?.results?.[0]||null,jobs,runs,scenarios,human_reviews:Number(human?.observations||0),human_participants:Number(human?.participants||0),human_eligible_participants:Number(human?.eligible_participants||0),human_historical_completed_participants:Number(human?.historical_completed_participants||0),human_carried_forward_participants:Number(human?.carried_forward_participants||0),human_participant_roster_display:Number(human?.participant_roster_display||0),empirical,protocol});
     }
-    if(parts[3]==='run' && method==='POST'){ await run(env.DB,`UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?`,[projectId]); if(env.COMPUTE_EXECUTOR==='github-actions'||corePipelineOnActions(env)){await enqueueOnce(env,projectId,'advance_project',{},98);return json({status:'queued',transport:'github-actions'});} const r=await advanceProject(env,projectId); const recovery=env.COMPUTE_EXECUTOR==='hybrid'?await recoverHybridStall(env,{reason:'manual_project_run'}):null; return json({advance:r,recovery,transport:env.COMPUTE_EXECUTOR==='hybrid'?'hybrid-self-heal':env.CDRS_QUEUE?'cloudflare-queue':'d1-fallback'}); }
+    if(parts[3]==='run' && method==='POST'){ await run(env.DB,`UPDATE projects SET reviewer_hold_marker=NULL WHERE id=?`,[projectId]); if(env.COMPUTE_EXECUTOR==='github-actions'||corePipelineOnActions(env)){const jobId=await enqueueOnce(env,projectId,'advance_project',{},98);return json({status:jobId?'queued':'already_queued',transport:'github-actions',dispatch:await wakeRunner(env,'manual_project_run')});} const r=await advanceProject(env,projectId); const recovery=env.COMPUTE_EXECUTOR==='hybrid'?await recoverHybridStall(env,{reason:'manual_project_run'}):null; return json({advance:r,recovery,transport:env.COMPUTE_EXECUTOR==='hybrid'?'hybrid-self-heal':env.CDRS_QUEUE?'cloudflare-queue':'d1-fallback'}); }
     if(parts[3]==='sources' && method==='GET'){ return json({sources:await all(env.DB,`SELECT * FROM data_sources WHERE project_id=? ORDER BY created_at DESC`,[projectId])}); }
     if(parts[3]==='official-sources' && parts[4]==='status' && method==='GET'){ return json(await officialSourceStatus(env,projectId)); }
     if(parts[3]==='official-sources' && parts[4]==='enable' && method==='POST'){ const b=await bodyJson(request); const ids=Array.isArray(b.connector_ids)?b.connector_ids:[b.connector_id].filter(Boolean); const out=[]; for(const id of ids) out.push({connector_id:id,...await enableOfficialConnector(env,projectId,id,(b.configs||{})[id]||b.config||{})}); await enqueueOnce(env,projectId,'collect_project',{refresh:true,official_enable:true},20,1); return json({enabled:out,status:await officialSourceStatus(env,projectId),collection:'queued'},201); }
     if(parts[3]==='official-sources' && parts[4]==='collect' && method==='POST'){ await enqueueOnce(env,projectId,'collect_project',{refresh:true,official_manual:true},20,1); let inline=null; try{inline=await collectOfficialInline(env,{projectId,limit:5,force:true});}catch(e){inline={attempted:[],error:String(e?.message||e)};} return json({status:'collected',queued:true,inline,status_after:await officialSourceStatus(env,projectId)}); }
     if(parts[3]==='official-sources' && parts[4]==='test' && method==='POST'){ const b=await bodyJson(request); return json(await testOfficialConnectorSafe(env,b.connector_id,b.config||{})); }
     if(parts[3]==='fdic' && parts[4]==='status' && method==='GET'){ return json(await fdicStatus(env,projectId)); }
-    if(parts[3]==='fdic' && parts[4]==='enable' && method==='POST'){ const enabled=await enableFdicConnectors(env,projectId); let links;try{links=await resolveFdicLinks(env,projectId,{autoConfirm:true,maxEpisodes:81});}catch(e){links={ok:false,...explainFdicError(e)};} await enqueueOnce(env,projectId,'collect_project',{refresh:true,fdic_manual:true},20,1); return json({status:'enabled',...enabled,links}); }
+    if(parts[3]==='fdic' && parts[4]==='enable' && method==='POST'){ const enabled=await enableFdicConnectors(env,projectId); let links;try{links=await resolveFdicLinks(env,projectId,{autoConfirm:true,maxEpisodes:81});}catch(e){links={ok:false,...explainFdicError(e)};} const collection=await requestFdicCollection(env,projectId); return json({status:'enabled',...enabled,links,collection}); }
     if(parts[3]==='fdic' && parts[4]==='resolve' && method==='POST'){ const b=await bodyJson(request); try{return json(await resolveFdicLinks(env,projectId,{autoConfirm:b.auto_confirm!==false,maxEpisodes:Number(b.max_episodes||81)}));}catch(e){const x=explainFdicError(e);return json({ok:false,...x},/^fdic_(upstream|timeout|network|rate|non_json)/.test(x.code)?502:500);} }
     if(parts[3]==='fdic' && parts[4]==='link' && method==='POST'){ const b=await bodyJson(request); const r=await confirmFdicLink(env,projectId,b); return json(r,201); }
-    if(parts[3]==='fdic' && parts[4]==='collect' && method==='POST'){ await enqueueOnce(env,projectId,'collect_project',{refresh:true,fdic_manual:true},20); return json({status:'queued'}); }
+    if(parts[3]==='fdic' && parts[4]==='collect' && method==='POST'){
+      if(await isHumanFrozen(env,projectId))return json({error:'human_freeze_active',hint:'인간실험 동결 중에는 외부 데이터를 수집하지 않습니다.'},409);
+      const requested=await requestFdicCollection(env,projectId); return json({...requested,dispatch:await wakeRunner(env,'manual_fdic_collect')}); }
+    if(parts[3]==='work-status' && method==='GET') return json(await workStatus(env,projectId));
     if(parts[3]==='fdic' && parts[4]==='reverification' && method==='POST'){ return json(await buildFdicReverificationRankings(env,projectId)); }
     if(parts[3]==='fdic' && parts[4]==='reverification' && method==='GET'){ return json(await getFdicReverificationRankings(env,projectId,{limit:Number(url.searchParams.get('limit')||81)})); }
     if(parts[3]==='fdic' && parts[4]==='workbench' && parts[5] && method==='GET'){ try{return json(await getFdicReverificationWorkbench(env,projectId,parts[5]));}catch(e){return json({error:String(e.message||e)},404);} }
@@ -423,7 +433,7 @@ async function api(request,env,ctx=null){
       }),livePool),liveOfficial))):'';
       return r?json({...r,stale,live_human:liveHuman,live_pool:livePool,live_official:liveOfficial,current_cycle:Number(p?.research_cycle||1),current_revision:Number(p?.evidence_revision||0),content_markdown:(immutableReport?liveNotice.replace('단, 논문 사용 전 점검 사항의 인간 참가자 현황은 현재 DB 상태를 반영해 표시합니다.','본문은 작성 당시 스냅샷으로 유지되며 위 현황만 현재 DB 수치입니다.'):liveNotice)+(!stale&&!immutableReport?patchLiveMatrixTable(md,matrixLive):md),data:safeJson(r.data_json,{})}):json({error:'report_not_ready'},404);
     }
-    if(parts[3]==='report' && method==='POST'){ if(['github-actions','hybrid'].includes(env.COMPUTE_EXECUTOR)){await enqueueOnce(env,projectId,'generate_report',{},95);return json({status:'queued',transport:'github-actions'},202);} return json(await generateReport(env,projectId)); }
+    if(parts[3]==='report' && method==='POST'){ if(['github-actions','hybrid'].includes(env.COMPUTE_EXECUTOR)){await enqueueOnce(env,projectId,'generate_report',{},95);return json({status:'queued',transport:'github-actions',dispatch:await wakeRunner(env,'manual_report')},202);} return json(await generateReport(env,projectId)); }
     if(parts[3]==='thesis' && method==='GET'){ try{
       const out=await serveThesis(env,projectId,{force:url.searchParams.get('rebuild')==='1'});
       if(out.inline)return json(out.inline);

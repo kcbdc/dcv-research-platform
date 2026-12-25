@@ -244,7 +244,7 @@ export async function collectFdicSource(env,projectId,source){
   // v0.10.14: accumulate rows inserted across the multi-tick pass; re-rank once at the end of a pass and only
   // when something changed (older builds re-ranked all episodes on every 2-link tick, ~600x/2 days, 0 rows).
   const passInserted=Number(safeJson(source.mapping_json,{}).fdic_pass_inserted||0)+inserted;
-  await run(env.DB,`UPDATE data_sources SET mapping_json=json_set(json_set(COALESCE(mapping_json,'{}'),'$.fdic_cursor',?),'$.fdic_pass_inserted',?),last_fetched_at=? WHERE id=?`,[nextCursor,partial?passInserted:0,partial?null:nowIso(),source.id]);
+  await run(env.DB,`UPDATE data_sources SET mapping_json=json_set(json_set(COALESCE(mapping_json,'{}'),'$.fdic_cursor',?),'$.fdic_pass_inserted',?),last_fetched_at=COALESCE(?,last_fetched_at) WHERE id=?`,[nextCursor,partial?passInserted:0,partial?null:nowIso(),source.id]);
   if(inserted>0||errors.length||!partial)await audit(env,projectId,'agent',`fdic.collect.${source.kind}`,'data_source',source.id,{linked:links.length,inserted,pass_inserted:passInserted,partial,errors:errors.length});
   let reverification=null;
   const ranked=await one(env.DB,`SELECT 1 x FROM fdic_reverification_rankings WHERE project_id=? LIMIT 1`,[projectId]).catch(()=>null);
@@ -349,6 +349,7 @@ export async function fdicStatus(env,projectId){
     env.DB.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN review_status='RESOLVED' THEN 1 ELSE 0 END) resolved,SUM(CASE WHEN review_status='IN_REVIEW' THEN 1 ELSE 0 END) in_review,SUM(CASE WHEN review_status='ESCALATED' THEN 1 ELSE 0 END) escalated FROM fdic_reverification_reviews WHERE project_id=?`).bind(projectId),
     env.DB.prepare(`SELECT v.review_status,v.cause_code,v.recommended_action,v.reviewer_name,v.evidence_revision,v.reviewed_at,v.updated_at,e.episode_name,e.year,r.priority_level,r.rank_num FROM fdic_reverification_reviews v JOIN empirical_episodes e ON e.id=v.episode_id JOIN fdic_reverification_rankings r ON r.episode_id=v.episode_id AND r.project_id=v.project_id WHERE v.project_id=? ORDER BY CASE v.review_status WHEN 'RESOLVED' THEN 0 WHEN 'ESCALATED' THEN 1 ELSE 2 END,COALESCE(r.rank_num,999) LIMIT 30`).bind(projectId)
   ];
+  const syncSources=(await all(env.DB,`SELECT kind,enabled,last_fetched_at,last_status,next_fetch_at,COALESCE(json_extract(mapping_json,'$.fdic_cursor'),0) cursor FROM data_sources WHERE project_id=? AND kind IN ('fdic_financials','fdic_sod') ORDER BY kind`,[projectId])).map(x=>({...x,cursor:Number(x.cursor||0)}));
   const b=await env.DB.batch(q);
   let rr;
   if(b.every(x=>Array.isArray(x?.results))) rr=b.map(x=>x.results);
@@ -373,7 +374,7 @@ export async function fdicStatus(env,projectId){
   const linkCounts=first(0),fin=first(1),sod=first(2),metrics=first(3),links=rows(4),latestMetrics=rows(5);
   const reverification={summary:first(7),rows:rows(6),methodology:{version:'FDIC-REVERIFY-v1',ranking:'mean empirical percentile of available absolute discrepancy dimensions; provenance is a tie-break/context flag rather than a numeric weight',concentration:'|panel concentration C - FDIC state-market HHI|; market definitions may differ, so diagnostic only',deposit:'|panel peak_outflow - FDIC maximum quarterly peak-to-trough deposit drawdown over year-1..year|; measurement windows differ, so diagnostic proxy',priority:'CRITICAL >=80th percentile aggregate; HIGH >=67th; MEDIUM >=33rd; LOW below 33rd; INSUFFICIENT when no comparable dimension'}};
   const reviews=first(8),reviewRows=rows(9);
-  return {links:{total:Number(linkCounts?.total||0),confirmed:Number(linkCounts?.confirmed||0),pending:Number(linkCounts?.pending||0),rows:links},financials:fin||{},sod:sod||{},market_metrics:{...(metrics||{}),rows_detail:latestMetrics},reverification,reviews:{summary:reviews||{},rows:reviewRows},methodology:{financials:'CERT-linked quarterly FDIC Financials, episode year-1 through episode year; stored as verification covariates',sod:'CERT-linked SOD at episode year; optional state-market HHI uses all institutions in target bank primary deposit state',promotion:'FDIC-derived measures do not overwrite thesis concentration/peak_outflow automatically'}};
+  return {links:{total:Number(linkCounts?.total||0),confirmed:Number(linkCounts?.confirmed||0),pending:Number(linkCounts?.pending||0),rows:links},sync_sources:syncSources,financials:fin||{},sod:sod||{},market_metrics:{...(metrics||{}),rows_detail:latestMetrics},reverification,reviews:{summary:reviews||{},rows:reviewRows},methodology:{financials:'CERT-linked quarterly FDIC Financials, episode year-1 through episode year; stored as verification covariates',sod:'CERT-linked SOD at episode year; optional state-market HHI uses all institutions in target bank primary deposit state',promotion:'FDIC-derived measures do not overwrite thesis concentration/peak_outflow automatically'}};
 }
 
 

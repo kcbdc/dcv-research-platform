@@ -278,7 +278,7 @@ function dispatchWarning(d){
   if(last.status==='not_configured')return '실행기 즉시 호출 불가: GITHUB_ACTIONS_TOKEN 미설정. GitHub 정기 실행 때 처리됩니다.';
   if(last.status==='dispatch_network_error')return '실행기 호출 실패: GitHub에 연결하지 못했습니다. 정기 실행 때 처리됩니다.';
   const why={401:'토큰이 만료되었거나 잘못되었습니다',403:'토큰 권한(Actions: write)이 부족하거나 호출이 제한되었습니다',404:'저장소·워크플로를 찾지 못했거나 토큰에 접근 권한이 없습니다',422:'워크플로가 비활성화되었거나 브랜치 설정이 다릅니다'}[last.http_status]||'GitHub가 요청을 거부했습니다';
-  return `실행기 호출 실패(HTTP ${last.http_status||'-'}): ${why}.`;
+  return `실행기 호출 실패(HTTP ${last.http_status||'-'}): ${why}.${d.target?` 호출 대상: ${d.target}.`:''} 즉시 실행만 안 되며, GitHub 5분 정기 실행으로는 계속 처리됩니다.`;
 }
 function workLine(label,w){
   const a=w?.active,done=w?.last_done,bad=w?.last_failed;
@@ -293,7 +293,7 @@ async function loadWorkStatus(){
     const lines=[workLine('자동 진행',w.advance),workLine('FDIC 수동 수집',w.fdic),workLine('외부 데이터 정기 수집',w.collect),workLine('보고서 생성',w.report_job),
       w.report?`최신 보고서 · 생성 ${fmtTs(w.report.created_at)} · Cycle ${num(w.report.research_cycle)} · Evidence r${w.report.evidence_revision}${w.report.stale_at?' · 이전 증거 기준':''}`:'최신 보고서 · 아직 생성된 보고서 없음'];
     if(w.executor==='hybrid')lines.push(`실행기(GitHub Actions) · ${r.runner_active?'실행 중':'대기'} · 마지막 실행 완료 ${r.last_completed_at?fmtTs(r.last_completed_at):'기록 없음'}`);
-    const warn=w.executor==='hybrid'?dispatchWarning(r.configured===false?{status:'not_configured'}:r.last_dispatch):'';if(warn)lines.unshift(`⚠ ${warn}`);
+    const warn=w.executor==='hybrid'?dispatchWarning(r.configured===false?{status:'not_configured'}:r.last_dispatch&&{...r.last_dispatch,target:r.target}):'';if(warn)lines.unshift(`⚠ ${warn}`);
     el.textContent=lines.join('\n');
   }catch(e){el.textContent=`작업 상태 조회 실패: ${e.message}`;}
 }
@@ -339,6 +339,9 @@ async function loadExternalMatrix(){
 for(const k of order){const field=`${k.toLowerCase()}_status`,before=pool.length;
 if(!before){const seen=rows.filter(r=>(r[field]||'NA')!=='NA').length;steps.push({stage:k,survivors:0,state:'blocked',before:0,seen});continue;}
 const observed=pool.filter(r=>(r[field]||'NA')!=='NA').length;
+// Synthetic: 확인 단계 실행이 없는 후보도 탐색에서 이미 탈락/경계보류로 종결됐을 수 있다. 실제로 계산이 남은 후보만 '부분 검증'이다.
+if(k==='Synthetic'&&observed){const open=pool.filter(r=>['pending','unresolved','provisionally_feasible'].includes(r.candidate_status)).length,passed=pool.filter(r=>r[field]==='PASS'),rejected=pool.filter(r=>r[field]==='FAIL'||(r[field]!=='PASS'&&['infeasible','confirmation_failed'].includes(r.candidate_status))).length;
+if(!open&&passed.length){steps.push({stage:k,survivors:passed.length,state:'done',before,observed:before,failN:rejected,holdN:before-passed.length-rejected,settled:true});pool=passed;continue;}}
 if(!observed){steps.push({stage:k,survivors:before,state:'na',before,observed:0});continue;}
 const failN=pool.filter(r=>(r[field]||'NA')==='FAIL').length,holdN=pool.filter(r=>(r[field]||'NA')==='HOLD').length;
 const underpowered=pool.filter(r=>(r[field]||'NA')==='HOLD'&&/UNDERPOWERED/.test(String(((r.detail||{})[k.toLowerCase()]||{}).reason||''))).length;
@@ -352,7 +355,7 @@ if(fm && steps.some(x=>x.state==='partial'))fm.textContent+=' · 주황 단계�
 if(fm && steps.some(x=>x.state==='hold'))fm.textContent+=' · 노란 단계는 탈락이 아니라 보류(신뢰구간이 제약을 아직 못 넘음)';
 if(fm && Number(vm.refresh_pending||0)>0)fm.textContent+=` · 매트릭스 ${num(vm.refresh_pending)}개 후보 갱신 중`;
 const cls={na:'funnel-na',partial:'funnel-partial',zero:'funnel-zero',hold:'funnel-hold',blocked:'funnel-blocked'};
-const sub=x=>x.state==='na'?`미검증 · ${num(x.survivors)} 대기`:x.state==='blocked'?`차단 · 앞 단계 통과 0${x.seen?` · 탈락 후보 관측 ${num(x.seen)}`:''}`:x.state==='partial'?`부분 검증 · ${num(x.observed)}/${num(x.before)} · ${Math.round(100*x.survivors/initial)}%`:x.state==='zero'?`통과 0 · 탈락 ${num(x.failN)}${x.holdN?` · 보류 ${num(x.holdN)}`:''}`:x.state==='hold'?`전원 보류 ${num(x.holdN)}${x.underpowered?` · 표본 부족 ${num(x.underpowered)}`:''} · 탈락 0`:`${Math.round(100*x.survivors/initial)}%`;
+const sub=x=>x.state==='na'?`미검증 · ${num(x.survivors)} 대기`:x.state==='blocked'?`차단 · 앞 단계 통과 0${x.seen?` · 탈락 후보 관측 ${num(x.seen)}`:''}`:x.state==='partial'?`부분 검증 · ${num(x.observed)}/${num(x.before)} · ${Math.round(100*x.survivors/initial)}%`:x.state==='zero'?`통과 0 · 탈락 ${num(x.failN)}${x.holdN?` · 보류 ${num(x.holdN)}`:''}`:x.state==='hold'?`전원 보류 ${num(x.holdN)}${x.underpowered?` · 표본 부족 ${num(x.underpowered)}`:''} · 탈락 0`:x.settled?`${Math.round(100*x.survivors/initial)}% · 탈락 ${num(x.failN)} · 경계 보류 ${num(x.holdN)} · 계산 완료`:`${Math.round(100*x.survivors/initial)}%`;
 funnel.innerHTML=steps.map(x=>`<div class="funnel-step ${cls[x.state]||''}" data-state="${x.state}" style="width:${Math.max(28,100*Math.sqrt(x.survivors/initial))}%"><span>${esc(x.stage)}</span><b>${x.state==='na'?'—':num(x.survivors)}</b><small>${esc(sub(x))}</small></div>`).join('');}
   }catch(e){badge.className='status-pill warn';badge.textContent='ERROR';sum.innerHTML=`<small class="text-danger">External Validation Matrix 로드 실패: ${esc(e.message)}</small>`;box.innerHTML='';const funnel=document.getElementById('externalFunnel');if(funnel)funnel.innerHTML='';}
 }

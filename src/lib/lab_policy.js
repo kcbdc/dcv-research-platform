@@ -73,3 +73,13 @@ export function validateLabOutput(output,role,sources){
   blockers:Array.isArray(output.blockers)?output.blockers.slice(0,12).map(String):[],recommendations:Array.isArray(output.recommendations)?output.recommendations.slice(0,12).map(String):[],
   objections:Array.isArray(output.objections)?output.objections.slice(0,5).filter(x=>x&&typeof x.work_key==='string'&&typeof x.reason==='string').map(x=>({work_key:x.work_key.slice(0,50),reason:x.reason.slice(0,1000)})):[],markdown:role.id==='writer'&&typeof output.markdown==='string'?output.markdown.slice(0,18000):'',documents:role.id==='leader'&&output.documents&&typeof output.documents==='object'?output.documents:{}};
 }
+
+// Workers AI daily neuron allocation resets at 00:00 UTC; polling before that only burns D1.
+export function nextAiQuotaReset(now=Date.now()){const d=new Date(now);return new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()+1,0,7,0)).toISOString();}
+// null: not a capacity problem. Otherwise the earliest useful retry time. These errors say nothing about the work itself.
+export function aiCapacityRetry(message,now=Date.now()){
+ const m=String(message||'');
+ if(!/\b429\b|rate.?limit|too many requests|capacity temporarily exceeded|\b3040\b|daily free allocation|\b4006\b|quota/i.test(m))return null;
+ const daily=/daily free allocation|\b4006\b|neuron/i.test(m);
+ return {daily,retry_at:daily?nextAiQuotaReset(now):new Date(now+1800000).toISOString()};
+}

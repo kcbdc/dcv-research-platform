@@ -227,6 +227,7 @@ export async function buildThesisData(env, projectId) {
     ['ecb','ECB'],
     ['human','Human']
   ];
+  const settledInfeasible=new Set(candRows.filter(c=>['infeasible','confirmation_failed'].includes(c.status)).map(c=>c.id));
   let strictPool = cands.map(c=>c.id);
   const funnelStages = [{ key:'baseline', stage:'Candidate pool', total:cands.length, survivors:cands.length, eliminated:0, pending:0, unavailable:false, survival_rate:cands.length?1:0 }];
   for (const [key,label] of FUNNEL_ORDER) {
@@ -241,7 +242,8 @@ export async function buildThesisData(env, projectId) {
     for(const id of strictPool){
       const code=(stageSnapshots.get(id)?.[key]?.code)||'MISSING';
       if(code==='PASS'){survivors++;next.push(id);}
-      else if(code==='FAIL')eliminated++;
+      // Rejected during exploration: decided without a confirmation run, so it is eliminated, not awaiting evidence.
+      else if(code==='FAIL'||(key==='synthetic'&&code==='MISSING'&&settledInfeasible.has(id)))eliminated++;
       else pending++;
     }
     strictPool=next;

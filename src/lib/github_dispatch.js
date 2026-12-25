@@ -50,7 +50,7 @@ export async function githubRunnerStatus(env){
     : await first(env,`SELECT COUNT(*) n,MIN(created_at) oldest FROM jobs WHERE status='queued' AND run_after<=? AND ${dueSql(env)}`,[now]);
   const dispatch=await first(env,`SELECT token,lease_until,updated_at FROM external_runner_leases WHERE id=?`,[DISPATCH_LEASE_ID]);
   return {
-    configured:!!(c.token&&c.owner&&c.repo&&c.workflow&&c.ref),
+    configured:!!(c.token&&c.owner&&c.repo&&c.workflow&&c.ref),target:`${c.owner}/${c.repo} · ${c.workflow} · ${c.ref}`,
     owner:c.owner||null,repo:c.repo||null,workflow:c.workflow||null,ref:c.ref||null,
     heavy_due:Number(heavy?.n||0),oldest_heavy_job:heavy?.oldest||null,
     runner_active:!!(runner?.lease_until&&runner.lease_until>now),runner_lease_until:runner?.lease_until||null,

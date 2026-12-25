@@ -4,7 +4,7 @@ import {one,all,run} from './db.js';
 import {uid,nowIso,safeJson,json,sha256Hex} from './util.js';
 import {cached,bust} from './memo.js';
 import {extractJson} from './ai.js';
-import {LAB_ROLES,MANUSCRIPT_SECTIONS,DEFAULT_DEADLINE,makeLabPlan,normalizeConfig,writingSection,validateJournalRow,validateLabOutput} from './lab_policy.js';
+import {LAB_ROLES,MANUSCRIPT_SECTIONS,DEFAULT_DEADLINE,makeLabPlan,normalizeConfig,writingSection,validateJournalRow,validateLabOutput,nextAiQuotaReset,aiCapacityRetry} from './lab_policy.js';
 import {readLabSnapshot,promptEvidence,collectLabLiterature} from './lab_evidence.js';
 import {buildLabPackage,labReadiness} from './lab_package.js';
 import {earlyManuscriptStatements} from './lab_manuscript_seed.js';
@@ -245,9 +245,9 @@ export async function processLabTick(env){
   }
   // Workers AI quota/capacity errors (429, 3040, daily allocation) are transient: retry in 30 min without consuming an attempt
   // and without escalating to `attention`, which previously froze the lab permanently after four 429s.
-  if(/\b429\b|rate.?limit|too many requests|capacity temporarily exceeded|\b3040\b|daily free allocation|\b4006\b|quota/i.test(message)){
-   const daily=/daily free allocation|\b4006\b|neuron/i.test(message);
-   const retryAt=daily?nextAiQuotaReset():new Date(Date.now()+1800000).toISOString();
+  const capacity=aiCapacityRetry(message);
+  if(capacity){
+   const {daily,retry_at:retryAt}=capacity;
    if(daily)message='AI_DAILY_QUOTA: '+message;
    await env.DB.batch([
     env.DB.prepare(`UPDATE lab_tasks SET status='retry',attempts=MAX(attempts-1,0),error=? WHERE campaign_id=? AND seq=? AND status='running' AND EXISTS(SELECT 1 FROM lab_campaigns WHERE id=? AND lease_token=?)`).bind(message,c.id,c.cursor,c.id,token),
@@ -287,8 +287,7 @@ export async function selfHealLabCampaigns(env,now=Date.now()){
  if(out.attention_resumed){await run(env.DB,`UPDATE lab_tasks SET status='retry',attempts=0 WHERE status IN ('running','retry') AND EXISTS(SELECT 1 FROM lab_campaigns c WHERE c.id=lab_tasks.campaign_id AND c.cursor=lab_tasks.seq AND c.status='active' AND c.updated_at=?)`,[ts]);}
  return out;
 }
-// Workers AI daily neuron allocation resets at 00:00 UTC; polling every 30 minutes before that only burns D1.
-export function nextAiQuotaReset(now=Date.now()){const d=new Date(now);return new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()+1,0,7,0)).toISOString();}
+export {nextAiQuotaReset};
 // Human-readable reason the lab is not running right now (dashboard).
 export function labDiagnosis(c,now=Date.now()){
  if(!c)return {state:'no_campaign',label:'연구실 캠페인이 없습니다.'};

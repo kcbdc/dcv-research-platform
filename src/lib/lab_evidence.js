@@ -8,6 +8,20 @@ export const LAB_SNAPSHOT_SCHEMA='DCV-LAB-EVIDENCE-5';
 // from project_cycle_stats; representative rows are sampled for AI writing context.
 // This prevents the autonomous lab from repeatedly reading hundreds/thousands of
 // D1 rows whenever unrelated project metadata changes.
+// The snapshot shares one D1 row (2 MB limit) with the source manifest. 240 complete run records alone exceed the limit
+// once a project has a full robust layer, which stopped every lab task. Size is reduced in fixed steps, the applied step
+// is recorded in the snapshot, and nothing but the bounded run sample is reduced (complete totals are in cycle_stats).
+export const SNAPSHOT_TARGET_BYTES=1_000_000,SNAPSHOT_MAX_BYTES=1_500_000;
+const RUN_CORE=['classification','boundary_score','metrics','constraints','result_hash','input_dependency_hash','cycle','engine_version','runner_code_revision','reviewer_source','reviewer_model_id','protocol_hash','scenario_hash'];
+const bytesOf=x=>new TextEncoder().encode(JSON.stringify(x)??'').length;
+const coreRun=r=>({...r,result:{...Object.fromEntries(RUN_CORE.filter(k=>r.result?.[k]!==undefined).map(k=>[k,r.result[k]])),...(r.result?.raw?{raw:{episodes:r.result.raw.episodes,decisions:r.result.raw.decisions}}:{})}});
+export function compactSnapshotRuns(snapshot,target=SNAPSHOT_TARGET_BYTES){
+ const {runs,...rest}=snapshot,budget=target-bytesOf(rest);
+ if(bytesOf(runs)<=budget)return snapshot;
+ let kept=runs.map(coreRun);
+ while(kept.length>30&&bytesOf(kept)>budget)kept=kept.slice(0,Math.max(30,Math.floor(kept.length/2)));
+ return {...snapshot,runs:kept,sampled:{...snapshot.sampled,runs:true},compaction:{runs:'core_fields_v1',rows_kept:kept.length,rows_read:runs.length}};
+}
 export async function readLabSnapshot(env,campaign,{force=false}={}){
  const p=await env.DB.prepare(`SELECT p.id,p.name,p.status,p.research_cycle,p.evidence_revision,p.reviewer_obs_count,p.candidate_count,
    COALESCE(cs.candidate_total,0) candidate_total,COALESCE(cs.candidate_pending,0) candidate_pending,
@@ -51,17 +65,19 @@ export async function readLabSnapshot(env,campaign,{force=false}={}){
  for(const [key,n] of Object.entries(limits))data[key]=data[key].slice(0,n);
  const cycleStats={candidate_total:Number(p.candidate_total||0),candidate_pending:Number(p.candidate_pending||0),candidate_active:Number(p.candidate_active||0),candidate_feasible:Number(p.candidate_feasible||0),candidate_infeasible:Number(p.candidate_infeasible||0),candidate_unresolved:Number(p.candidate_unresolved||0),simulation_total:Number(p.simulation_total||0),simulation_exploration:Number(p.simulation_exploration||0),simulation_refinement:Number(p.simulation_refinement||0),simulation_confirmation:Number(p.simulation_confirmation||0),simulation_robust:Number(p.simulation_robust||0),latest_simulation_at:p.latest_simulation_at||null,regret_updated_at:p.regret_updated_at||null};
  const project={id:p.id,name:p.name,status:p.status,research_cycle:p.research_cycle,evidence_revision:p.evidence_revision,reviewer_obs_count:p.reviewer_obs_count,candidate_count:p.candidate_count};
- const snapshot={schema:LAB_SNAPSHOT_SCHEMA,signature,project,cycle_stats:cycleStats,captured_at:nowIso(),truncated,sampled:{candidates:data.candidates.length<cycleStats.candidate_total,runs:data.runs.length<cycleStats.simulation_total},...data,
+ let snapshot={schema:LAB_SNAPSHOT_SCHEMA,signature,project,cycle_stats:cycleStats,captured_at:nowIso(),truncated,sampled:{candidates:data.candidates.length<cycleStats.candidate_total,runs:data.runs.length<cycleStats.simulation_total},...data,
   config:data.config[0]||{},human:{},protocol:data.protocol[0]||{}};
  snapshot.config={research_question:snapshot.config.research_question,design:safeJson(snapshot.config.design_json),constraints:safeJson(snapshot.config.constraints_json),benchmark:safeJson(snapshot.config.benchmark_json),validation:safeJson(snapshot.config.validation_json)};
  snapshot.protocol={hash:snapshot.protocol.protocol_hash,content:safeJson(snapshot.protocol.protocol_json)};
  snapshot.runs=snapshot.runs.map(r=>({...r,result:safeJson(r.result_json),result_json:undefined}));
  snapshot.research=await readLabResearch(env,p);snapshot.human=snapshot.research.human;
+ snapshot=compactSnapshotRuns(snapshot);
  snapshot.diagnostics=diagnoseSnapshot(snapshot);snapshot.claims=makeResearchClaims(snapshot);
  snapshot.data_digest=await sha256Hex({project:{id:p.id,cycle,revision:rev},cycle_stats:cycleStats,config:snapshot.config,candidates:snapshot.candidates,episodes:snapshot.episodes,human:snapshot.human,protocol:snapshot.protocol,validation:snapshot.validation,runs:snapshot.runs,research:snapshot.research});
  snapshot.digest=await sha256Hex(JSON.stringify(snapshot));
  const serialized=JSON.stringify(snapshot);
- if(new TextEncoder().encode(serialized).length>1_500_000)throw new Error('evidence_snapshot_too_large: narrow the project or export offline');
+ const size=new TextEncoder().encode(serialized).length;
+ if(size>SNAPSHOT_MAX_BYTES)throw new Error('evidence_snapshot_too_large: '+Math.round(size/1000)+' KB ('+Object.entries(snapshot).map(([k,v])=>[k,bytesOf(v)]).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([k,n])=>k+' '+Math.round(n/1000)+' KB').join(', ')+')');
  return snapshot;
 }
 export function diagnoseSnapshot(s){

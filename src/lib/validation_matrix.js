@@ -1,6 +1,11 @@
 import { all, one, latestReviewerFit, enqueueOnce } from './db.js';
 import { nowIso, uid, safeJson } from './util.js';
 
+// Later layers are only run for Synthetic-confirmed candidates (enqueueRobustValidation). A candidate that was rejected or
+// ended on the boundary before that has no later result by design: its empty cells are final, not work in the queue.
+export function stoppedReason(candidateStatus){
+  return ['infeasible','confirmation_failed'].includes(candidateStatus)?'REJECTED':candidateStatus==='boundary_hold'?'BOUNDARY':null;
+}
 const DIMS=['Synthetic','Historical','Adversarial','BIS','ECB','Human'];
 const classStatus=v=>v==='FEASIBLE'?'PASS':v==='INFEASIBLE'?'FAIL':v==='UNRESOLVED'?'HOLD':'NA';
 const validationStatus=v=>v==='CONFIRM'?'PASS':v==='REJECT'?'FAIL':v==='HOLD'?'HOLD':'NA';
@@ -220,5 +225,5 @@ export async function getValidationMatrix(env,projectId){
   const summary={total:rows.length,PASS:0,PARTIAL:0,HOLD:0,FAIL:0,NA:0,dimensions:{}};
   for(const k of DIMS)summary.dimensions[k]={PASS:0,HOLD:0,FAIL:0,NA:0};
   for(const r of rows){summary[r.overall_status]=(summary[r.overall_status]||0)+1;for(const k of DIMS){const s=r[k.toLowerCase()+'_status']||'NA';summary.dimensions[k][s]=(summary.dimensions[k][s]||0)+1;}}
-  return {refresh_pending:pendingRefresh,project_id:projectId,project_name:p.name||projectId,cycle,revision:rev,current_cycle:currentCycle,current_revision:currentRev,stale,stale_reason:stale?'CURRENT_REVISION_REVALIDATION_PENDING':null,snapshot_updated_at:snapshotUpdatedAt,served_at:nowIso(),generated_at:snapshotUpdatedAt||nowIso(),basis:stale?'LAST_KNOWN_VALID_SNAPSHOT':'CURRENT_PROJECT_ONLY',dimensions:DIMS,summary,rows:rows.map(r=>({...r,detail:safeJson(r.detail_json,{})}))};
+  return {refresh_pending:pendingRefresh,project_id:projectId,project_name:p.name||projectId,cycle,revision:rev,current_cycle:currentCycle,current_revision:currentRev,stale,stale_reason:stale?'CURRENT_REVISION_REVALIDATION_PENDING':null,snapshot_updated_at:snapshotUpdatedAt,served_at:nowIso(),generated_at:snapshotUpdatedAt||nowIso(),basis:stale?'LAST_KNOWN_VALID_SNAPSHOT':'CURRENT_PROJECT_ONLY',dimensions:DIMS,summary,rows:rows.map(r=>({...r,stopped:stoppedReason(r.candidate_status),detail:safeJson(r.detail_json,{})}))};
 }

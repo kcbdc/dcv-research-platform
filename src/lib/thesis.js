@@ -10,7 +10,7 @@ import { officialSourceStatus } from './official_sources.js';
 import { assessDoctoralRigorSnapshot } from './doctoral_rigor.js';
 import {replicationStatus} from './replication.js';
 import {assessExternalValidity} from './external_validity.js';
-import { withNoninferiority } from './validation_matrix.js';
+import { withNoninferiority, stoppedReason } from './validation_matrix.js';
 
 const CLASS_SQL = `CASE
   WHEN c.status='pending' THEN 'unevaluated'
@@ -171,7 +171,10 @@ export async function buildThesisData(env, projectId) {
     const human = humanFailed&&syn.code==='PASS'?wrapStatus('FAIL',{source:'reviewer_fit',reason:fitDetail.reason}):wrapStatus(humanPending?'HOLD':validationToStatusCode(hv?.status), { source:humanPending?'human_pending':humanValidation.has(candId)?'human_recompute_validation':'human_screen_validation',reason:humanPending?(rmodel&&Number(rmodel.research_cycle)===cycle&&Number(rmodel.evidence_revision)===rev?'HUMAN_RECOMPUTE_PENDING':'HUMAN_REVIEWER_MODEL_PENDING'):undefined,measurements:{count:hv?1:0,loss_mean:hm.loss_mean??null,fp_rate:hm.fp_rate??null,fn_rate:hm.fn_rate??null,review_burden:hm.review_burden??null,recovery_time:hm.recovery_time??null} });
     return { historical: hist, synthetic: syn, adversarial: adv, bis, ecb, human };
   };
-  const stageSnapshots = new Map(cands.map(c => [c.id, candidateStageSnapshot(c.id)]));
+  // The code stays MISSING (nothing was measured); `not_applicable` says that nothing will be measured either.
+  const markStopped=(statuses,status)=>{const why=stoppedReason(status);return why?Object.fromEntries(Object.entries(statuses).map(([k,s])=>[k,s.code==='MISSING'?{...s,not_applicable:why}:s])):statuses;};
+  const poolStatus=xs=>{const n={eligible:0,rejected:0,boundary:0,open:0};for(const s of xs)n[s==='confirmed_feasible'?'eligible':stoppedReason(s)==='REJECTED'?'rejected':stoppedReason(s)==='BOUNDARY'?'boundary':'open']++;return n;};
+  const stageSnapshots = new Map(cands.map(c => [c.id, markStopped(candidateStageSnapshot(c.id),c.status)]));
   const candidatePool = [];
   const seenCand = new Set();
   const pushCand = x => { if (!x || seenCand.has(x.id)) return; seenCand.add(x.id); candidatePool.push(x); };
@@ -194,7 +197,7 @@ export async function buildThesisData(env, projectId) {
       label: `${String(c.estimator || 'ema').toUpperCase()} · σ=${c.sigma} · α=${c.alpha} · K=${c.K} · d=${c.d} · W=${c.W} · m=${c.m}`,
       short_label: `#${i + 1}`,
       sigma: c.sigma, alpha: c.alpha, K: c.K, d: c.d, W: c.W, m: c.m, estimator: c.estimator,
-      klass: c.klass, max_regret: c.max_regret, boundary_score: c.boundary_score,
+      klass: c.klass, stopped: stoppedReason(c.status), max_regret: c.max_regret, boundary_score: c.boundary_score,
       survived_count, available_count, failed_count, boundary_count, overall_code,
       statuses
     };
@@ -203,7 +206,8 @@ export async function buildThesisData(env, projectId) {
     const counts = { PASS:0, FAIL:0, HOLD:0, MISSING:0 };
     for (const c of cands) counts[(stageSnapshots.get(c.id)?.[key]?.code)||'MISSING']++;
     const observed = counts.PASS + counts.FAIL + counts.HOLD;
-    return { stage_key:key, stage:label, ...counts, total:cands.length, observed, coverage:r4(cands.length ? observed / cands.length : 0), survival_rate:r4(observed ? counts.PASS / observed : 0) };
+    const not_applicable=cands.filter(c=>stageSnapshots.get(c.id)?.[key]?.not_applicable).length;
+    return { stage_key:key, stage:label, ...counts, not_applicable, pending:counts.MISSING-not_applicable, total:cands.length, observed, coverage:r4(cands.length ? observed / cands.length : 0), survival_rate:r4(observed ? counts.PASS / observed : 0) };
   });
   const validation_matrix = {
     stages: STAGE_KEYS.map(([key, label]) => ({ key, label })),
@@ -211,6 +215,7 @@ export async function buildThesisData(env, projectId) {
     summary: matrixSummary,
     displayed_rows: matrixRows.length,
     total_candidates: cands.length,
+    pool_status: poolStatus(cands.map(c=>c.status)),
     note: 'Historical/Synthetic use phase classifications. BIS/ECB use the powered external phase (EXTERNAL-POWER-v1) when available, otherwise the stress-scenario subset (HOLD there = underpowered). Adversarial is derived from stress-scenario subsets; when scenario-level classifications are absent, stored scenario metrics are checked against current loss/false-positive/false-negative/review-burden/recovery-time constraints when available. Human uses the latest current evidence_revision human_recompute validation.'
   };
 
@@ -277,22 +282,24 @@ export async function buildThesisData(env, projectId) {
       GROUP BY research_cycle,evidence_revision
       ORDER BY research_cycle DESC,evidence_revision DESC LIMIT 1`,[projectId,cycle,cycle,rev]);
     if(previous){
-      const old=await all(env.DB,`SELECT m.*,c.estimator,c.sigma,c.alpha,c.authority_k,c.delay_d
+      const old=await all(env.DB,`SELECT m.*,c.estimator,c.sigma,c.alpha,c.authority_k,c.delay_d,c.status candidate_status
         FROM candidate_validation_matrix m JOIN design_candidates c ON c.id=m.candidate_id
         WHERE m.project_id=? AND m.research_cycle=? AND m.evidence_revision=?`,
         [projectId,previous.research_cycle,previous.evidence_revision]);
       if(old.length){
         const mapKeys={historical:'historical_status',synthetic:'synthetic_status',adversarial:'adversarial_status',bis:'bis_status',ecb:'ecb_status',human:'human_status'};
         const normalize=x=>x==='NA'?'MISSING':x;
-        const archived=old.map((r,i)=>({candidate_id:r.candidate_id,label:`${String(r.estimator||'ema').toUpperCase()} · σ=${r.sigma} · α=${r.alpha} · K=${r.authority_k}`,rank:i+1,statuses:Object.fromEntries(Object.entries(mapKeys).map(([k,v])=>[k,wrapStatus(normalize(r[v]||'NA'))]))}));
+        const archived=old.map((r,i)=>({candidate_id:r.candidate_id,label:`${String(r.estimator||'ema').toUpperCase()} · σ=${r.sigma} · α=${r.alpha} · K=${r.authority_k}`,rank:i+1,stopped:stoppedReason(r.candidate_status),statuses:markStopped(Object.fromEntries(Object.entries(mapKeys).map(([k,v])=>[k,wrapStatus(normalize(r[v]||'NA'))])),r.candidate_status)}));
         validation_matrix.rows=archived;
         validation_matrix.total_candidates=old.length;
+        validation_matrix.pool_status=poolStatus(old.map(r=>r.candidate_status));
         validation_matrix.displayed_rows=old.length;
         validation_matrix.summary=STAGE_KEYS.map(([k,label])=>{
           const counts={PASS:0,FAIL:0,HOLD:0,MISSING:0};
           for(const r of archived)counts[r.statuses[k].code]++;
           const observed=old.length-counts.MISSING;
-          return {stage_key:k,stage:label,...counts,total:old.length,observed,coverage:observed/old.length,survival_rate:observed?counts.PASS/observed:0};
+          const not_applicable=archived.filter(r=>r.statuses[k].not_applicable).length;
+          return {stage_key:k,stage:label,...counts,not_applicable,pending:counts.MISSING-not_applicable,total:old.length,observed,coverage:observed/old.length,survival_rate:observed?counts.PASS/observed:0};
         });
         validation_matrix.snapshot={research_cycle:Number(previous.research_cycle),evidence_revision:Number(previous.evidence_revision),updated_at:previous.updated_at,stale:true,basis:'LAST_KNOWN_VALID_SNAPSHOT'};
         const stages=[{key:'baseline',stage:'Candidate pool',total:old.length,survivors:old.length,eliminated:0,pending:0,unavailable:false,survival_rate:1}];

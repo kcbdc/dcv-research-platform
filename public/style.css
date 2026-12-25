@@ -1267,3 +1267,6 @@ html,body{overflow-x:clip!important}
 
 /* v1.0.4: every line of the work status is a separate answer; never hide it behind an inner scroll */
 #workStatus.fdic-status{max-height:none!important;overflow:visible!important;font-family:inherit}
+
+/* v1.0.6: candidates that stopped before a layer (final) vs. cells still waiting for a result */
+.matrix-cell.matrix-off{font-weight:500;white-space:nowrap}.matrix-cell.matrix-off-rejected{background:#fbeee8!important;color:#8f4a2f!important}.matrix-cell.matrix-off-boundary{background:#fdf5dc!important;color:#7a5b0c!important}

@@ -20,6 +20,7 @@ import { latestProtocol } from './lib/rigor.js';
 import { serveThesis } from './lib/thesis_snapshot.js';
 import { registerEvidence, approvalGates, assertNotHumanFrozen, setHumanFreeze, isHumanFrozen, deferHumanEvidence, flushDeferredHumanEvidence } from './lib/evidence.js';
 import { humanPoolStatus, setHumanPool } from './lib/human_pool.js';
+import { issuePilot, pilotStatus, nextPilotTask, answerPilotTask, finishPilot } from './lib/human_pilot.js';
 import { humanDiagnosis, startImprovedHumanProtocol } from './lib/human_improve.js';
 import { SOURCE_PRESETS } from './lib/source_presets.js';
 import { explainFdicError, resolveFdicLinks, confirmFdicLink, fdicStatus, enableFdicConnectors, buildFdicReverificationRankings, getFdicReverificationRankings, getFdicReverificationWorkbench, saveFdicReverificationReview, attachFdicReviewEvidenceRevision } from './lib/fdic.js';
@@ -192,6 +193,13 @@ async function api(request,env,ctx=null){
 
   if(parts[0]==='api'&&parts[1]==='projects'&&parts[2]&&parts[3]==='reviewer-login'&&method==='POST'){
     try{const b=await bodyJson(request),fp=`${request.headers.get('cf-connecting-ip')||'no-ip'}|${request.headers.get('user-agent')||'no-ua'}`;return json(await loginHumanInvite(env,b.invite_token,fp,parts[2]),200);}catch(e){const code=String(e.message||'');const status=code==='human_invite_device_mismatch'?409:400;return json({error:code},status);}
+  }
+
+  // Pilot participants hold a random one-person link token; every handler verifies it before touching data.
+  if(access==='pilot-session'){
+    const token=request.headers.get('x-pilot-token')||'';
+    try{const b=await bodyJson(request);return json(await (parts[2]==='next'?nextPilotTask(env,token):parts[2]==='answer'?answerPilotTask(env,token,b):finishPilot(env,token,b)));}
+    catch(e){const m=String(e.message||e);return json({error:/no such table/i.test(m)?'pilot_schema_pending':m},m==='invalid_pilot_link'?401:/already/.test(m)?409:400);}
   }
 
   // Participant-facing human-study endpoints are deliberately outside admin auth.
@@ -383,6 +391,10 @@ async function api(request,env,ctx=null){
     if(parts[3]==='replication' && parts[4]==='start' && method==='POST'){ await assertNotHumanFrozen(env,projectId); const b=await bodyJson(request); return json(await startIndependentReplication(env,projectId,b),201); }
     if(parts[3]==='human-freeze' && method==='GET'){ const r=await one(env.DB,`SELECT human_freeze,human_freeze_at,human_freeze_reason,human_freeze_cycle,research_cycle FROM projects WHERE id=?`,[projectId]); return r?json({human_freeze:Number(r.human_freeze||0)===1,human_freeze_at:r.human_freeze_at,human_freeze_reason:r.human_freeze_reason,human_freeze_cycle:r.human_freeze_cycle,research_cycle:Number(r.research_cycle||1)}):json({error:'project_not_found'},404); }
     if(parts[3]==='human-diagnosis' && method==='GET')return json(await humanDiagnosis(env,projectId));
+    if(parts[3]==='human-pilot' && (method==='GET'||method==='POST')){
+      try{return method==='GET'?json(await pilotStatus(env,projectId)):json(await issuePilot(env,projectId,await bodyJson(request)),201);}
+      catch(e){const m=String(e.message||e);return json({error:/no such table/i.test(m)?'pilot_schema_pending':m},/project_not_found/.test(m)?404:/exists|limit/.test(m)?409:400);}
+    }
     if(parts[3]==='human-improvement' && method==='POST'){
       try{return json(await startImprovedHumanProtocol(env,projectId,await bodyJson(request)),201);}
       catch(e){const m=String(e.message||e);return json({error:m},/project_not_found/.test(m)?404:/human_freeze_active|already|wait_for|not_allowed/.test(m)?409:400);}

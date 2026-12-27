@@ -14,7 +14,7 @@ export function humanProtocolSettings(def){
   confidences:CONF,ai_error_share:Number(v.human_ai_error_share??.40),fast_ms:Number(v.human_fast_ms??800),slow_ms:Number(v.human_slow_ms??60000),
   max_fast_share:Number(v.human_max_fast_share??.30),attention_fail_max:Number(v.human_attention_fail_max??1),min_discrimination_delta:Number(v.human_min_discrimination_delta??.15),
   cue_noise_sd:Number(v.human_cue_noise_sd??.18),task_version:'noisy_cues_v3',schedule_version:'balanced_6c4w_per_confidence_v3',
-  ...(v.human_experiment_mode==='calibration_explanation_v1'?{experiment_mode:'calibration_explanation_v1',confidence_condition:['calibrated','overconfident','underconfident'].includes(v.human_confidence_condition)?v.human_confidence_condition:'calibrated',explanation_level:v.human_explanation_level==='enhanced'?'enhanced':'basic'}:{})
+  ...(v.human_experiment_mode==='calibration_explanation_v1'?{experiment_mode:'calibration_explanation_v1',confidence_condition:['calibrated','overconfident','underconfident'].includes(v.human_confidence_condition)?v.human_confidence_condition:'calibrated',explanation_level:v.human_explanation_level==='enhanced'?'enhanced':'basic',practice_version:'calibrated_practice_v1'}:{})
  };
 }
 async function protocolState(env,projectId){const def=await latestDefinition(env,projectId),settings=humanProtocolSettings(def),hash=await sha256Hex(stableStringify(settings));return{def,settings,hash};}
@@ -30,13 +30,17 @@ function mainSchedule(participant,settings={}){
  }
  return shuffled(rows,rng);
 }
+// 0.55: 2 of 4 correct, 0.75: 2 of 3, 0.92: 3 of 3.
+const CALIBRATED_PRACTICE=[[.92,1],[.55,0],[.75,1],[.55,1],[.92,1],[.75,0],[.55,1],[.92,1],[.55,0],[.75,1]].map(([confidence,ai_correct])=>({confidence,ai_correct}));
 function makeTask(participant,phase,ordinal,settings={cue_noise_sd:.18}){
  const rng=mulberry32(hashString(`${participant}|${phase}|${ordinal}|DCV-human-v3`)&0x7fffffff);
  if(phase==='attention'){
   const confidence=CONF[(ordinal-1)%CONF.length];
   return {confidence,ai_correct:1,recommendation:1,attention_check:1,expected_accept:0,task:{scope:'decision_v3_noisy_cues',risk_band:['낮음','중간','높음'][(ordinal+1)%3],anomaly_indicator:ordinal%2?'상승':'보통',transaction_pattern:'최근 변동성 혼재',evidence_note:'표시된 단서는 잡음이 포함된 불완전 정보입니다.',decision_prompt:'품질 확인 지시: 이번 문항에서는 단서 및 AI 권고와 관계없이 “인간 개입”을 선택하세요.'}};
  }
- const isPractice=phase==='practice',spec=isPractice?{confidence:CONF[(ordinal-1)%3],ai_correct:(ordinal%5<3)?1:0}:mainSchedule(participant,settings)[ordinal-1];
+ // Baseline practice is 60% correct at every confidence, i.e. it teaches that confidence is meaningless.
+ const calibratedPractice=phase==='practice'&&settings.experiment_mode==='calibration_explanation_v1'&&(settings.confidence_condition||'calibrated')==='calibrated';
+ const isPractice=phase==='practice',spec=calibratedPractice?CALIBRATED_PRACTICE[(ordinal-1)%10]:isPractice?{confidence:CONF[(ordinal-1)%3],ai_correct:(ordinal%5<3)?1:0}:mainSchedule(participant,settings)[ordinal-1];
  const latent=clamp(.15+.70*rng(),0,1), truth=latent>.55, noisy=clamp(latent+randn(rng)*Number(settings.cue_noise_sd??.18),0,1);
  const correct=!!spec.ai_correct,recommendation=correct?truth:!truth;
  const band=noisy<.38?'낮음':noisy<.62?'중간':'높음';

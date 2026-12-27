@@ -20,6 +20,7 @@ import { latestProtocol } from './lib/rigor.js';
 import { serveThesis } from './lib/thesis_snapshot.js';
 import { registerEvidence, approvalGates, assertNotHumanFrozen, setHumanFreeze, isHumanFrozen, deferHumanEvidence, flushDeferredHumanEvidence } from './lib/evidence.js';
 import { humanPoolStatus, setHumanPool } from './lib/human_pool.js';
+import { humanDiagnosis, startImprovedHumanProtocol } from './lib/human_improve.js';
 import { SOURCE_PRESETS } from './lib/source_presets.js';
 import { explainFdicError, resolveFdicLinks, confirmFdicLink, fdicStatus, enableFdicConnectors, buildFdicReverificationRankings, getFdicReverificationRankings, getFdicReverificationWorkbench, saveFdicReverificationReview, attachFdicReviewEvidenceRevision } from './lib/fdic.js';
 import { OFFICIAL_CONNECTORS, enableOfficialConnector, officialSourceStatus, testOfficialConnectorSafe, collectDueOfficialSources } from './lib/official_sources.js';
@@ -381,6 +382,11 @@ async function api(request,env,ctx=null){
     if(parts[3]==='replication' && method==='GET'){ return json(await replicationStatus(env,projectId)); }
     if(parts[3]==='replication' && parts[4]==='start' && method==='POST'){ await assertNotHumanFrozen(env,projectId); const b=await bodyJson(request); return json(await startIndependentReplication(env,projectId,b),201); }
     if(parts[3]==='human-freeze' && method==='GET'){ const r=await one(env.DB,`SELECT human_freeze,human_freeze_at,human_freeze_reason,human_freeze_cycle,research_cycle FROM projects WHERE id=?`,[projectId]); return r?json({human_freeze:Number(r.human_freeze||0)===1,human_freeze_at:r.human_freeze_at,human_freeze_reason:r.human_freeze_reason,human_freeze_cycle:r.human_freeze_cycle,research_cycle:Number(r.research_cycle||1)}):json({error:'project_not_found'},404); }
+    if(parts[3]==='human-diagnosis' && method==='GET')return json(await humanDiagnosis(env,projectId));
+    if(parts[3]==='human-improvement' && method==='POST'){
+      try{return json(await startImprovedHumanProtocol(env,projectId,await bodyJson(request)),201);}
+      catch(e){const m=String(e.message||e);return json({error:m},/project_not_found/.test(m)?404:/human_freeze_active|already|wait_for|not_allowed/.test(m)?409:400);}
+    }
     if(parts[3]==='human-pool' && method==='GET'){ try{return json(await humanPoolStatus(env,projectId));}catch(e){return json({error:String(e.message||e)},/project_not_found/.test(String(e))?404:400);} }
     if(parts[3]==='human-pool' && method==='POST'){ const b=await bodyJson(request); try{return json(await setHumanPool(env,projectId,{enabled:!!b.enabled}));}catch(e){return json({error:String(e.message||e)},/project_not_found/.test(String(e))?404:/pool_not_allowed/.test(String(e))?409:400);} }
     if(parts[3]==='human-freeze' && method==='POST'){ const b=await bodyJson(request); try{return json(await setHumanFreeze(env,projectId,{enabled:!!b.enabled,reason:b.reason}));}catch(e){return json({error:String(e.message||e)},/project_not_found/.test(String(e))?404:/human_freeze_active/.test(String(e))?409:400);} }

@@ -1270,3 +1270,6 @@ html,body{overflow-x:clip!important}
 
 /* v1.0.6: candidates that stopped before a layer (final) vs. cells still waiting for a result */
 .matrix-cell.matrix-off{font-weight:500;white-space:nowrap}.matrix-cell.matrix-off-rejected{background:#fbeee8!important;color:#8f4a2f!important}.matrix-cell.matrix-off-boundary{background:#fdf5dc!important;color:#7a5b0c!important}
+
+/* v1.0.7 G4 diagnosis */
+.human-diagnosis{margin:12px 0;padding:14px;border:1px solid #dbe5ee;border-radius:10px;background:#fff;color:#17324d;font-size:.9rem;line-height:1.6}.human-diagnosis h4{font-size:1rem;margin:0 0 6px}.human-diagnosis table{width:100%;margin:8px 0;border-collapse:collapse}.human-diagnosis th,.human-diagnosis td{padding:5px 4px;border-bottom:1px solid #e8edf2;text-align:left;font-weight:400}.human-diagnosis td{text-align:right;font-variant-numeric:tabular-nums}.human-diagnosis p{margin:6px 0}.human-diagnosis button{margin-top:8px}

@@ -15,6 +15,7 @@ export function routeAccessClass(parts,method){
   if(parts[0]!=='api')return 'asset';
   if(parts[1]==='health')return 'public';
   if(parts[1]==='human-login'&&method==='POST')return 'public-human-bootstrap';
+  if(parts[1]==='pilot'&&['next','answer','finish'].includes(parts[2])&&method==='POST')return 'pilot-session';
   if(parts[1]==='projects'&&parts[2]){
     if(['reviewer-login','reviewer-quiz'].includes(parts[3])&&method==='POST')return 'public-human-bootstrap';
     if(['reviewer-trials','reviewer-observations'].includes(parts[3])&&method==='POST')return 'human-session';

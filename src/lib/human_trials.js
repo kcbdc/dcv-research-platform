@@ -109,7 +109,7 @@ async function bindHumanInvite(env,projectId,participant,inviteToken,cycle,reque
  if(row.status==='unused')await run(env.DB,`UPDATE reviewer_invites SET status='used',participant_hash=?,request_fingerprint_hash=?,used_at=? WHERE id=? AND status='unused'`,[participant,fpHash,nowIso(),row.id]);
  const check=await one(env.DB,`SELECT participant_hash,status FROM reviewer_invites WHERE id=?`,[row.id]);if(String(check?.participant_hash||'')!==String(participant)||check?.status!=='used')throw new Error('human_invite_binding_failed');return {invite_id:row.id,subject_hash:row.subject_hash||null};
 }
-function postPracticePlan(participant,settings){
+export function postPracticePlan(participant,settings){
  const main=mainSchedule(participant,settings).map((x,i)=>({phase:'main',mainOrdinal:i+1,spec:x})),rng=mulberry32(hashString(`attention-slots|${participant}`)&0x7fffffff);
  const slots=[4+Math.floor(rng()*6),14+Math.floor(rng()*7),24+Math.floor(rng()*7)].sort((a,b)=>a-b),out=[];let mi=0,ai=0;
  for(let pos=1;pos<=settings.main_n+settings.attention_n;pos++){if(ai<slots.length&&pos===slots[ai]){out.push({phase:'attention',attentionOrdinal:ai+1});ai++;}else{out.push(main[mi++]);}}

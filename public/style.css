@@ -1273,3 +1273,8 @@ html,body{overflow-x:clip!important}
 
 /* v1.0.7 G4 diagnosis */
 .human-diagnosis{margin:12px 0;padding:14px;border:1px solid #dbe5ee;border-radius:10px;background:#fff;color:#17324d;font-size:.9rem;line-height:1.6}.human-diagnosis h4{font-size:1rem;margin:0 0 6px}.human-diagnosis table{width:100%;margin:8px 0;border-collapse:collapse}.human-diagnosis th,.human-diagnosis td{padding:5px 4px;border-bottom:1px solid #e8edf2;text-align:left;font-weight:400}.human-diagnosis td{text-align:right;font-variant-numeric:tabular-nums}.human-diagnosis p{margin:6px 0}.human-diagnosis button{margin-top:8px}
+
+/* v1.0.8 */
+.pilot-person{padding:7px 0;border-bottom:1px solid #e8edf2}.pilot-issue{display:flex;gap:8px;margin:6px 0}.pilot-issue input{min-width:0}.human-diagnosis .pilot-issue button{margin:0;white-space:nowrap}.pilot-link code{display:block;word-break:break-all;user-select:all}.pilot-link small{display:block}
+/* The project header (title and five buttons) covered half of a phone screen while it was pinned. */
+@media(max-width:991.98px){#detailPanel .panel-head{position:static!important}}

@@ -1,0 +1,7 @@
+*{box-sizing:border-box}body{margin:0;background:#f4f7fa;color:#17324d;font:17px/1.65 -apple-system,"Noto Sans KR","Malgun Gothic",sans-serif;word-break:keep-all}
+main{max-width:620px;margin:0 auto;padding:24px 18px 40px}h1{font-size:1.4rem;line-height:1.4;margin:0 0 12px}p{margin:0 0 14px}ul{margin:0 0 18px;padding-left:1.2em}li{margin-bottom:6px}
+.step{color:#526b82;font-size:.95rem}progress{width:100%;height:8px;margin:4px 0 20px;accent-color:#0878b9}
+dl{margin:0 0 16px;background:#fff;border:1px solid #d9e3ec;border-radius:10px;padding:4px 16px}dl div{display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #e8eef3}dl div:last-child{border:0}dt{color:#526b82}dd{margin:0;font-weight:700;text-align:right}
+.note{color:#3f576d;font-size:.95rem}.prompt{font-weight:700}.actions{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+button{min-height:54px;padding:10px 16px;border:1px solid #0878b9;border-radius:10px;background:#0878b9;color:#fff;font:inherit;font-weight:700;cursor:pointer}button.alt{background:#fff;color:#075f94}button:disabled{opacity:.55}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #f0a92e;outline-offset:2px}
+.wide{width:100%}fieldset{border:0;padding:0;margin:0 0 22px}legend{font-weight:700;margin-bottom:6px}label{display:flex;gap:10px;align-items:center;min-height:44px}input{width:20px;height:20px;accent-color:#0878b9;flex:none}textarea{width:100%;min-height:96px;padding:10px;border:1px solid #9fb2c3;border-radius:8px;font:inherit}.error{color:#a32020}

@@ -486,7 +486,7 @@ window.addEventListener('dcv:project-loaded',()=>{if($('#hbStudy')){$('#hbStudy'
  const cause={
   CONFIDENCE_FOLLOWING:'참가자는 위험 단서가 아니라 AI가 표시한 신뢰도를 따라 수용했습니다.',
   WEAK_CUE_USE:'참가자가 위험 단서를 사용하긴 했지만 기준을 넘을 만큼 충분하지 않았습니다.',
-  NO_CUE_USE:'참가자의 수용 여부가 위험 단서와 관련이 없었습니다. 단서의 의미가 전달되지 않았을 가능성이 있습니다.',
+  NO_CUE_USE:'참가자의 수용 여부가 위험 단서와도, 표시 신뢰도와도 관련이 없었습니다. 단서의 뜻이 전달되지 않았거나 문항에 집중하지 않았을 수 있으며, 이 자료만으로는 구분할 수 없습니다. 예비시험으로 확인하세요.',
   CRITERION_MET:'판별력 기준을 충족했습니다.',NO_DATA:'분석 가능한 응답이 없습니다.'};
  const errors={human_freeze_active:'인간 실험이 동결 상태입니다. 동결을 해제한 뒤 다시 시도하세요.',wait_for_running_job:'실행 중인 작업이 있습니다. 끝난 뒤 다시 시도하세요.',improved_protocol_already_active:'이미 개선 규약을 사용 중입니다.',improvement_not_allowed_in_replication_cycle:'독립 재현 주기에서는 규약을 바꿀 수 없습니다.'};
  let shown=null;
@@ -498,7 +498,7 @@ window.addEventListener('dcv:project-loaded',()=>{if($('#hbStudy')){$('#hbStudy'
    box.innerHTML=`<h4>G4 ${esc(d.performance_status)}</h4><p>${esc(cause[d.cause]||d.cause)}</p>
     <table><tbody><tr><th>판별력(정답 수용률 − 오답 수용률)</th><td>${n3(c.estimate)} (${n3(c.lo)}~${n3(c.hi)})</td></tr><tr><th>통과 기준(95% 하한)</th><td>${n3(c.minimum)} 이상</td></tr>${d.cue_rule_ceiling?`<tr><th>단서만 따라도 가능한 판별력</th><td>${n3(d.cue_rule_ceiling)}</td></tr>`:''}<tr><th>단서가 권고와 일치할 때 수용률 증가</th><td>${range(e.cue_effect)}</td></tr><tr><th>표시 신뢰도가 높을 때 수용률 증가</th><td>${range(e.confidence_effect)}</td></tr><tr><th>신뢰도 영향을 뺀 판별력</th><td>${range(e.within_confidence)}</td></tr></tbody></table>
     <table><thead><tr><th>표시 신뢰도</th><td>실제 AI 정답률</td><td>참가자 수용률</td></tr></thead><tbody>${d.answers.by_confidence.map(x=>`<tr><th>${pc(x.confidence)}</th><td>${pc(x.ai_accuracy)}</td><td>${pc(x.accept_rate)}</td></tr>`).join('')}</tbody></table>
-    ${misleading?'<p>현행 과제에서는 표시 신뢰도가 실제 정답률과 연결돼 있지 않아, 신뢰도를 믿을수록 판별력이 0에 가까워집니다.</p>':''}
+    ${misleading&&d.cause==='CONFIDENCE_FOLLOWING'?'<p>현행 과제에서는 표시 신뢰도가 실제 정답률과 연결돼 있지 않아, 신뢰도를 믿을수록 판별력이 0에 가까워집니다.</p>':''}
     ${d.more_of_the_same_can_pass===false?'<p><b>같은 과제로 참가자를 더 모아도 통과를 기대하기 어렵습니다.</b> 신뢰구간 상한이 이미 기준보다 낮습니다.</p>':''}
     <p>현재 주기 참가: 완료 ${num(s.current_cycle_completed)}명 · 시작 ${num(s.current_cycle_started)}명 · 미사용 초대코드 ${num(s.unused_invites)}개 · 마지막 응답 ${s.last_answer_at?fmtTs(s.last_answer_at):'없음'}. 새 참가자가 완료하기 전에는 인간 수치가 바뀌지 않습니다.</p>
     ${d.improvement.available&&d.performance_status!=='PASS'?`<button id="humanImproveBtn" class="btn-future w-100" type="button" ${d.improvement.frozen?'disabled':''}>개선 규약으로 새 주기 시작</button><p><small>${d.improvement.frozen?'실험 동결을 해제해야 시작할 수 있습니다.':`새 참가자 ${num(d.improvement.planned_participants)}명이 필요합니다. 기준 ${n3(d.improvement.minimum)}은 그대로이며 이번 결과는 보존됩니다.`}</small></p>`:''}`;
@@ -509,4 +509,31 @@ window.addEventListener('dcv:project-loaded',()=>{if($('#hbStudy')){$('#hbStudy'
    };
   }catch(x){box.textContent=`진단 실패: ${x.message}`;}finally{btn.disabled=false;}
  };
+})();
+
+/* ── v1.0.8 pilot of the improved task: separate tables, never part of the analysis ── */
+(function(){
+ const btn=document.querySelector('#humanPilotBtn'),box=document.querySelector('#humanPilot');if(!btn||!box)return;
+ const pc=x=>x==null?'-':`${(100*x).toFixed(0)}%`;
+ const decision={
+  COLLECTING:d=>`판단하기에는 아직 이릅니다. 최소 ${d.minimum}명이 완료해야 합니다(현재 ${d.completed}명).`,
+  GO:()=>'참가자가 단서를 충분히 사용했습니다. 개선 규약으로 새 주기를 시작할 만합니다.',
+  UNCERTAIN:d=>`단서 사용이 경계 수준입니다. ${d.completed<d.maximum?`${d.maximum}명까지 더 확인하세요.`:'문항 설명을 보완하는 편이 안전합니다.'}`,
+  REVISE:()=>'설명을 넣어도 단서를 거의 쓰지 않았습니다. 새 주기를 시작하지 말고 문항을 먼저 고치세요.',
+  ENGAGEMENT:()=>'불성실 응답이 3분의 1을 넘습니다. 문항보다 참여 방식(보상, 시간, 안내)을 먼저 고치세요.'};
+ const errors={pilot_label_exists:'이미 사용한 번호입니다. 다른 번호를 입력하세요.',pilot_limit_reached:'예비시험 최대 인원에 도달했습니다.',pilot_schema_pending:'DB 업데이트가 아직 적용되지 않았습니다. 몇 분 뒤 다시 시도하세요.',pilot_label_required:'참가자 번호를 입력하세요.'};
+ const flag={ATTENTION:'주의확인 실패',TOO_FAST:'너무 빠른 응답',SAME_ANSWER:'같은 답 반복'},means={stop:'이해함',allow:'반대로 이해',unsure:'모름'},basis={risk_cue:'위험 단서',anomaly:'이상징후',confidence:'AI 신뢰도',recommendation:'AI 권고 자체',habit:'거의 같은 답'};
+ let link='';
+ async function load(){
+  const pid=current,d=await api(`/api/projects/${pid}/human-pilot`);if(current!==pid)return;
+  box.innerHTML=`<h4>개선 문항 예비시험</h4><p>${esc(decision[d.decision]?.(d)||d.decision)}</p>
+   <table><tbody><tr><th>완료 · 유효</th><td>${num(d.completed)}명 · ${num(d.usable)}명</td></tr><tr><th>단서로 판단한 문항 비율(추정)</th><td>${pc(d.cue_share.estimate)}${d.cue_share.lo==null?'':` (${pc(d.cue_share.lo)}~${pc(d.cue_share.hi)})`}</td></tr><tr><th>시작 기준 · 수정 기준</th><td>${pc(d.rule.go)} 이상 · ${pc(d.rule.revise)} 미만</td></tr><tr><th>'위험 높음'의 뜻을 이해함</th><td>${num(d.understood_cue)}/${num(d.completed)}명</td></tr></tbody></table>
+   ${d.participants.map(p=>`<div class="pilot-person"><b>${esc(p.label)}</b> ${p.status==='done'?`완료 · 단서 사용 ${pc(p.cue_share)}`:p.status==='started'?`진행 ${num(p.answered)}/${num(d.total_questions)}`:'링크 발급됨'}${p.flags.length?` · <span class="text-danger">${p.flags.map(x=>flag[x]).join(', ')}</span>`:''}${p.feedback?`<br><small>단서 뜻: ${means[p.feedback.high_risk_means]} · 판단 근거: ${esc(p.feedback.basis.map(x=>basis[x]).join(', ')||'응답 없음')}${p.feedback.comment?` · “${esc(p.feedback.comment)}”`:''}</small>`:''}</div>`).join('')}
+   <label for="pilotLabel">예비 참가자 번호</label><div class="pilot-issue"><input id="pilotLabel" class="form-control" maxlength="40" value="예비-${String(d.participants.length+1).padStart(2,'0')}"><button id="pilotIssue" class="btn-future" type="button">링크 만들기</button></div>
+   ${link?`<div class="pilot-link"><code>${esc(link)}</code><button id="pilotCopy" class="btn-ghost" type="button">링크 복사</button><small>이 링크는 지금만 표시됩니다. 한 사람에게 하나씩 보내세요.</small></div>`:''}
+   <p><small>본 연구 데이터와 분리해 저장하며 G4·보고서·연구주기를 바꾸지 않습니다. 예비 참가자는 본 실험에 다시 참여시키지 마세요.</small></p>`;
+  box.querySelector('#pilotIssue').onclick=async e=>{e.target.disabled=true;try{const r=await api(`/api/projects/${pid}/human-pilot`,{method:'POST',body:JSON.stringify({label:box.querySelector('#pilotLabel').value})});link=`${location.origin}/pilot.html#${r.token}`;await load();}catch(x){e.target.disabled=false;toast(errors[x.message]||x.message,true);}};
+  const copy=box.querySelector('#pilotCopy');if(copy)copy.onclick=async()=>{try{await navigator.clipboard.writeText(link);toast('링크를 복사했습니다.');}catch{toast('복사하지 못했습니다. 주소를 길게 눌러 복사하세요.',true);}};
+ }
+ btn.onclick=async()=>{if(!current)return;btn.disabled=true;link='';box.hidden=false;box.textContent='예비시험 현황을 불러오는 중입니다.';try{await load();}catch(x){box.textContent=errors[x.message]||`불러오기 실패: ${x.message}`;}finally{btn.disabled=false;}};
 })();

@@ -443,7 +443,8 @@ async function api(request,env,ctx=null){
         officialSourceStatus(env,projectId).catch(()=>({sources:[]})),humanPoolStatus(env,projectId).catch(()=>null)]);
       const minHuman=Number(hp?.min_human_participants||32);
       if((stale && Number(liveHuman?.protocol_participants||0)>=minHuman) || (stale&&livePool?.enabled&&Number(livePool.poolable_total||0)>=minHuman)) await enqueueOnce(env,projectId,'generate_report',{},105,1);
-      const liveNotice=`> 현재 저장된 인간실험: 누적 참가자 ${Number(liveHuman?.participants||0)}명 / 관측 ${Number(liveHuman?.observations||0)}건, 현재 인간실험 규약 대상 ${Number(liveHuman?.protocol_participants||0)}명, 현재 주기 적격 완료 ${Number(liveHuman?.publication_participants||0)}명, 합산 적용 적격 ${livePool?.enabled?Number(livePool.poolable_total||0):Number(liveHuman?.publication_participants||0)}명(사전 기준 ${minHuman}명), 과거 주기·규약별 완료 기록 ${Number(liveHuman?.historical_completed_participants||0)}명(주기 간 중복 가능). ${livePool?.enabled?`과거 적격 재검증 합산 ${livePool.poolable_total}명 / ${minHuman}명 (${livePool.eligibility_status}).`:"과거 자료 합산 미활성화."}
+      const n0=x=>Number(x||0).toLocaleString('en-US'),analysed=livePool?.enabled?Number(livePool.poolable_total||0):Number(liveHuman?.publication_participants||0),shared=livePool?.enabled?Number(livePool.deduped_same_subject||0):0;
+      const liveNotice=`> 인간실험 현황(조회 시점, Cycle ${Number(p?.research_cycle||1)}): 참여 시작 ${n0(liveHuman?.protocol_participants)}명 → 완료·품질 충족 ${n0(liveHuman?.publication_participants)}명 → 분석 적격 ${n0(analysed)}명 / 사전 기준 ${n0(minHuman)}명(${analysed>=minHuman?'충족':`${n0(minHuman-analysed)}명 부족`}).${shared?` 참가자 번호가 같은 완료 ${n0(shared)}건은 한 사람으로 계산했습니다.`:''}${livePool?.enabled&&livePool.prior_included?` 분석 적격에는 같은 규약의 이전 주기 ${n0(livePool.prior_included)}명이 포함됩니다.`:''} 전체 주기 누적: 등록 ${n0(liveHuman?.participants)}명, 관측 ${n0(liveHuman?.observations)}건, 완료 기록 ${n0(liveHuman?.historical_completed_participants)}명(주기 간 중복 가능).
 > 아래 본문의 수치·표는 보고서 작성 당시의 증거 스냅샷(Cycle ${r?.research_cycle||'-'} · Evidence r${r?.evidence_revision??'-'})입니다.${stale?' 현재 보고서는 이전 증거 스냅샷이며 최신 보고서 재생성을 자동 요청했습니다.':''} 단, 논문 사용 전 점검 사항의 인간 참가자 현황은 현재 DB 상태를 반영해 표시합니다.
 
 `;
@@ -452,9 +453,9 @@ async function api(request,env,ctx=null){
       const md=r?(immutableReport?r.content_markdown:patchLegacyMatrixLabels(patchLiveOfficialTable(patchLiveHumanPool(patchLiveHumanChecklist(r.content_markdown,{
         ...liveHuman,
         publication_participants:livePool?.enabled?Number(livePool.poolable_total||0):liveHuman.publication_participants,
-        min_participants:minHuman
+        min_participants:minHuman,research_cycle:Number(p?.research_cycle||1)
       }),livePool),liveOfficial))):'';
-      return r?json({...r,stale,live_human:liveHuman,live_pool:livePool,live_official:liveOfficial,current_cycle:Number(p?.research_cycle||1),current_revision:Number(p?.evidence_revision||0),content_markdown:(immutableReport?liveNotice.replace('단, 논문 사용 전 점검 사항의 인간 참가자 현황은 현재 DB 상태를 반영해 표시합니다.','본문은 작성 당시 스냅샷으로 유지되며 위 현황만 현재 DB 수치입니다.'):liveNotice)+(!stale&&!immutableReport?patchLiveMatrixTable(md,matrixLive):md),data:safeJson(r.data_json,{})}):json({error:'report_not_ready'},404);
+      return r?json({...r,stale,live_human:liveHuman,live_pool:livePool,live_official:liveOfficial,current_cycle:Number(p?.research_cycle||1),current_revision:Number(p?.evidence_revision||0),content_markdown:(immutableReport?liveNotice.replace('단, 논문 사용 전 점검 사항의 인간 참가자 현황은 현재 DB 상태를 반영해 표시합니다.','본문의 인간 참가자 수도 작성 당시 값이므로, 최신 인원은 위 현황을 보십시오.'):liveNotice)+(!stale&&!immutableReport?patchLiveMatrixTable(md,matrixLive):md),data:safeJson(r.data_json,{})}):json({error:'report_not_ready'},404);
     }
     if(parts[3]==='report' && method==='POST'){ if(['github-actions','hybrid'].includes(env.COMPUTE_EXECUTOR)){await enqueueOnce(env,projectId,'generate_report',{},95);return json({status:'queued',transport:'github-actions',dispatch:await wakeRunner(env,'manual_report')},202);} return json(await generateReport(env,projectId)); }
     if(parts[3]==='thesis' && method==='GET'){ try{

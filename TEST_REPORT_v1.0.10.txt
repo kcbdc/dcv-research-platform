@@ -1,0 +1,3 @@
+Unit tests: 460/460 pass (2 new; one runs three participants through the public API with the same number: 1 -> 3 after correction).
+wrangler deploy --dry-run: success. Browser check at 412 px: panel, correction, next number P004; no overflow or page errors.
+Not run: production D1, live site.

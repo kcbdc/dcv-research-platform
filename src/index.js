@@ -390,7 +390,7 @@ async function api(request,env,ctx=null){
     if(parts[3]==='replication' && method==='GET'){ return json(await replicationStatus(env,projectId)); }
     if(parts[3]==='replication' && parts[4]==='start' && method==='POST'){ await assertNotHumanFrozen(env,projectId); const b=await bodyJson(request); return json(await startIndependentReplication(env,projectId,b),201); }
     if(parts[3]==='human-freeze' && method==='GET'){ const r=await one(env.DB,`SELECT human_freeze,human_freeze_at,human_freeze_reason,human_freeze_cycle,research_cycle FROM projects WHERE id=?`,[projectId]); return r?json({human_freeze:Number(r.human_freeze||0)===1,human_freeze_at:r.human_freeze_at,human_freeze_reason:r.human_freeze_reason,human_freeze_cycle:r.human_freeze_cycle,research_cycle:Number(r.research_cycle||1)}):json({error:'project_not_found'},404); }
-    if(parts[3]==='human-diagnosis' && method==='GET')return json(await humanDiagnosis(env,projectId));
+    if(parts[3]==='human-diagnosis' && method==='GET')return json(await humanDiagnosis(env,projectId,{resamples:url.searchParams.get('quick')==='1'?0:400}));
     if(parts[3]==='human-pilot' && (method==='GET'||method==='POST')){
       try{return method==='GET'?json(await pilotStatus(env,projectId)):json(await issuePilot(env,projectId,await bodyJson(request)),201);}
       catch(e){const m=String(e.message||e);return json({error:/no such table/i.test(m)?'pilot_schema_pending':m},/project_not_found/.test(m)?404:/exists|limit/.test(m)?409:400);}

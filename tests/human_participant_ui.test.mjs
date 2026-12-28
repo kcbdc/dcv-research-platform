@@ -40,6 +40,6 @@ test('paper checklist distinguishes current-protocol participants from publicati
   const t=await buildThesisData(env,projectId),items=checklist(t).join(' | ');
   assert.equal(t.reviewer.protocol_participants,1);
   assert.equal(t.reviewer.participants,0);
-  assert.match(items,/규약 대상 참가자는 1명/);
-  assert.match(items,/주분석에 포함 가능한 완료 참가자는 0명/);
+  assert.match(items,/보고서 작성 시점, Cycle \d+\): 참여 시작 1명/);
+  assert.match(items,/주분석 적격자 0명, 사전 기준 \d+명\(\d+명 부족\)/);
 });

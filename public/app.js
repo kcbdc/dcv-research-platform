@@ -482,18 +482,18 @@ window.addEventListener('dcv:project-loaded',()=>{if($('#hbStudy')){$('#hbStudy'
 /* ── v1.0.7 G4 diagnosis: why the human criterion failed, and the preregistered next experiment ── */
 (function(){
  const btn=document.querySelector('#humanDiagnosisBtn'),box=document.querySelector('#humanDiagnosis');if(!btn||!box)return;
- const n3=x=>x==null?'-':Number(x).toFixed(3),pc=x=>x==null?'-':`${(100*x).toFixed(0)}%`,range=x=>x?.estimate==null?'-':`${n3(x.estimate)} (${n3(x.lo)}~${n3(x.hi)})`;
+ const n3=x=>x==null?'-':Number(x).toFixed(3),pc=x=>x==null?'-':`${(100*x).toFixed(0)}%`,range=x=>x?.estimate==null?'-':x.lo==null?n3(x.estimate):`${n3(x.estimate)} (${n3(x.lo)}~${n3(x.hi)})`;
  const cause={
   CONFIDENCE_FOLLOWING:'참가자는 위험 단서가 아니라 AI가 표시한 신뢰도를 따라 수용했습니다.',
   WEAK_CUE_USE:'참가자가 위험 단서를 사용하긴 했지만 기준을 넘을 만큼 충분하지 않았습니다.',
   NO_CUE_USE:'참가자의 수용 여부가 위험 단서와도, 표시 신뢰도와도 관련이 없었습니다. 단서의 뜻이 전달되지 않았거나 문항에 집중하지 않았을 수 있으며, 이 자료만으로는 구분할 수 없습니다. 예비시험으로 확인하세요.',
-  CRITERION_MET:'판별력 기준을 충족했습니다.',NO_DATA:'분석 가능한 응답이 없습니다.'};
+  CRITERION_MET:'판별력 기준을 충족했습니다.',NO_DATA:'분석 가능한 응답이 없습니다.',NOT_ESTIMATED:'서버 계산 한도 때문에 원인별 신뢰구간은 생략했습니다. G4 수치는 저장된 정식 결과입니다. 잠시 뒤 다시 누르면 전체 진단을 볼 수 있습니다.'};
  const errors={human_freeze_active:'인간 실험이 동결 상태입니다. 동결을 해제한 뒤 다시 시도하세요.',wait_for_running_job:'실행 중인 작업이 있습니다. 끝난 뒤 다시 시도하세요.',improved_protocol_already_active:'이미 개선 규약을 사용 중입니다.',improvement_not_allowed_in_replication_cycle:'독립 재현 주기에서는 규약을 바꿀 수 없습니다.'};
  let shown=null;
  btn.onclick=async()=>{
   if(!current)return;const pid=current;btn.disabled=true;box.hidden=false;box.textContent='저장된 응답을 분석하는 중입니다.';
   try{
-   const d=await api(`/api/projects/${pid}/human-diagnosis`);if(current!==pid){box.hidden=true;return;}shown=pid;
+   const path=`/api/projects/${pid}/human-diagnosis`,d=await api(path).catch(x=>{if(x.status!==503)throw x;return api(path+'?quick=1');});if(current!==pid){box.hidden=true;return;}shown=pid;
    const c=d.criterion,s=d.sample,e=d.answers.effects,misleading=!d.protocol.confidence_matches_accuracy;
    box.innerHTML=`<h4>G4 ${esc(d.performance_status)}</h4><p>${esc(cause[d.cause]||d.cause)}</p>
     <table><tbody><tr><th>판별력(정답 수용률 − 오답 수용률)</th><td>${n3(c.estimate)} (${n3(c.lo)}~${n3(c.hi)})</td></tr><tr><th>통과 기준(95% 하한)</th><td>${n3(c.minimum)} 이상</td></tr>${d.cue_rule_ceiling?`<tr><th>단서만 따라도 가능한 판별력</th><td>${n3(d.cue_rule_ceiling)}</td></tr>`:''}<tr><th>단서가 권고와 일치할 때 수용률 증가</th><td>${range(e.cue_effect)}</td></tr><tr><th>표시 신뢰도가 높을 때 수용률 증가</th><td>${range(e.confidence_effect)}</td></tr><tr><th>신뢰도 영향을 뺀 판별력</th><td>${range(e.within_confidence)}</td></tr></tbody></table>
@@ -505,9 +505,9 @@ window.addEventListener('dcv:project-loaded',()=>{if($('#hbStudy')){$('#hbStudy'
    const go=box.querySelector('#humanImproveBtn');if(go)go.onclick=async()=>{
     if(current!==shown){box.hidden=true;return;}
     if(!confirm(`Cycle ${d.improvement.next_cycle}을 시작할까요?\n\n· 후보 전체를 처음부터 다시 계산합니다.\n· 기존 초대코드는 쓸 수 없고 새 참가자 ${d.improvement.planned_participants}명이 필요합니다.\n· 이번 주기의 G4 ${d.performance_status} 결과는 기록으로 남습니다.\n· 이전 주기로 되돌릴 수 없습니다.`))return;
-    go.disabled=true;try{const r=await api(`/api/projects/${shown}/human-improvement`,{method:'POST',body:JSON.stringify({confirm:'NEW_HUMAN_CYCLE'})});box.textContent=`Cycle ${r.research_cycle}을 시작했습니다. 새 초대코드를 발급해 참가자를 모집하세요.`;await openProject(shown);}catch(x){go.disabled=false;toast(errors[x.message]||x.message,true);}
+    go.disabled=true;try{const r=await api(`/api/projects/${shown}/human-improvement`,{method:'POST',body:JSON.stringify({confirm:'NEW_HUMAN_CYCLE'})});box.textContent=`Cycle ${r.research_cycle}을 시작했습니다. 새 초대코드를 발급해 참가자를 모집하세요.`;await openProject(shown);}catch(x){go.disabled=false;toast(x.status===503?'서버가 응답하지 않았습니다. 화면을 새로 고쳐 주기 번호가 바뀌었는지 먼저 확인하세요.':errors[x.message]||x.message,true);}
    };
-  }catch(x){box.textContent=`진단 실패: ${x.message}`;}finally{btn.disabled=false;}
+  }catch(x){box.textContent=x.status===503?'서버 계산 한도에 걸렸습니다. 1분 뒤 다시 눌러 주세요. 저장된 데이터는 바뀌지 않았습니다.':`진단 실패: ${x.message}`;}finally{btn.disabled=false;}
  };
 })();
 

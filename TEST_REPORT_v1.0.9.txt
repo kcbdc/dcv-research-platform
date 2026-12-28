@@ -1,0 +1,5 @@
+Unit tests: 458/458 pass (2 new). wrangler deploy --dry-run: success.
+Diagnosis output compared with v1.0.8 on the same 33-participant database: identical. 80 random datasets: max difference 0.
+Worker-side time excluding DB, fresh process: diagnosis about 105 ms -> 7-10 ms; new-cycle start about 113 ms -> about 8 ms.
+Browser check at 412 px: forced 503 falls back to the light diagnosis; full diagnosis and new-cycle button work.
+Not run: production Worker CPU metrics, production D1, live site.

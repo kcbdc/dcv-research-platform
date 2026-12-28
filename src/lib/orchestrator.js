@@ -391,7 +391,15 @@ async function execute(env,job){
     case 'research_confirm_final': return executeFinal(env,id,payload.hash);
     case 'seed_empirical_panel': return seedBundledEmpiricalPanel(env,id);
     case 'define_project': { const r=await defineProject(env,id); if(r.status==='CONFIRM') await enqueue(env,id,'collect_project',{},20); return r; }
-    case 'collect_project': { if(await isHumanFrozen(env,id)) return {skipped:'human_freeze_active'}; const kinds=Array.isArray(payload.kinds)&&payload.kinds.length?payload.kinds:null,connectorIds=Array.isArray(payload.connector_ids)&&payload.connector_ids.length?payload.connector_ids:null;
+    case 'collect_project': {
+      // Freeze blocks new outside data, not the calculation of a cycle that already started: continue the setup chain
+      // with stored data. Only the setup request (no refresh, no targeted kinds) carries the chain.
+      if(await isHumanFrozen(env,id)){
+        if(payload.refresh||payload.kinds?.length||payload.connector_ids?.length)return {skipped:'human_freeze_active'};
+        const empty=!await one(env.DB,'SELECT 1 x FROM design_candidates c JOIN projects p ON p.id=c.project_id AND p.research_cycle=c.research_cycle WHERE c.project_id=? LIMIT 1',[id]);
+        if(empty)await enqueueOnce(env,id,'measure_project',{},30);
+        return {skipped:'human_freeze_active',continued:empty};
+      } const kinds=Array.isArray(payload.kinds)&&payload.kinds.length?payload.kinds:null,connectorIds=Array.isArray(payload.connector_ids)&&payload.connector_ids.length?payload.connector_ids:null;
       // Targeted requests run now; next_fetch_at only throttles the periodic refresh.
       const r=await collectProject(env,id,{dueOnly:!!payload.refresh&&!kinds&&!connectorIds,kinds:kinds?[kinds[0]]:null,connectorIds});
       // One FDIC episode per job keeps each job inside the D1 budget. Continue the same request until every kind has
